@@ -1,0 +1,13 @@
+.tmp/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+kext/build/
+fw/cache/
+__pycache__/
+*.pyc
+
+kext/include/FwBinary.cpp
+
+kext/DerivedData/
+kext/include/FwBinary.cpp

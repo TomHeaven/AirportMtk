@@ -1,0 +1,1299 @@
+//
+//  AirportMtk7922V2.cpp
+//  AirportMtk7922-Sonoma
+//
+//  Created by qcwap on 2023/6/27.
+//  Copyright © 2023 钟先耀. All rights reserved.
+//
+
+#include "AirportMtk7922V2.hpp"
+#include <mach/mach_time.h>
+#include <sys/_netstat.h>
+#include <crypto/sha1.h>
+#include <net80211/ieee80211_priv.h>
+#include <net80211/ieee80211_var.h>
+
+#include "AirportMtk7922SkywalkInterface.hpp"
+#include "MtkPCIEDeviceWrapper.hpp"
+
+#define super IO80211Controller
+OSDefineMetaClassAndStructors(AirportMtk7922, IO80211Controller);
+OSDefineMetaClassAndStructors(MtkTimeout, OSObject)
+
+IO80211WorkQueue *gMtkWorkloop;
+IOCommandGate *gMtkCommandGate;
+extern int gMtkIdlePollUs;   /* MtkMwx.cpp: idle RX poll interval (us) */
+
+void AirportMtk7922::releaseAll()
+{
+    OSSafeReleaseNULL(driverLogPipe);
+    OSSafeReleaseNULL(driverDataPathPipe);
+    OSSafeReleaseNULL(driverSnapshotsPipe);
+    OSSafeReleaseNULL(driverFaultReporter);
+    if (fHalService) {
+        fHalService->release();
+        fHalService = NULL;
+    }
+    if (gMtkWorkloop) {
+        if (gMtkCommandGate) {
+//            gMtkCommandGate->disable();
+            gMtkWorkloop->removeEventSource(gMtkCommandGate);
+            gMtkCommandGate->release();
+            gMtkCommandGate = NULL;
+        }
+        if (scanSource) {
+            scanSource->cancelTimeout();
+            scanSource->disable();
+            gMtkWorkloop->removeEventSource(scanSource);
+            scanSource->release();
+            scanSource = NULL;
+        }
+        if (fWatchdogWorkLoop && watchdogTimer) {
+            watchdogTimer->cancelTimeout();
+            fWatchdogWorkLoop->removeEventSource(watchdogTimer);
+            watchdogTimer->release();
+            watchdogTimer = NULL;
+            if (rxPollTimer) {
+                rxPollTimer->cancelTimeout();
+                rxPollTimer->disable();
+                fWatchdogWorkLoop->removeEventSource(rxPollTimer);
+                rxPollTimer->release();
+                rxPollTimer = NULL;
+            }
+            fWatchdogWorkLoop->release();
+            fWatchdogWorkLoop = NULL;
+        }
+        gMtkWorkloop->release();
+        gMtkWorkloop = NULL;
+    }
+    unregistPM();
+}
+
+void AirportMtk7922::
+eventHandler(struct ieee80211com *ic, int msgCode, void *data)
+{
+    AirportMtk7922 *that = OSDynamicCast(AirportMtk7922, ic->ic_ac.ac_if.controller);
+    IO80211SkywalkInterface *interface = that->fNetIf;
+    if (!interface)
+        return;
+    switch (msgCode) {
+        case IEEE80211_EVT_COUNTRY_CODE_UPDATE:
+            interface->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, NULL, 0, 0);
+            break;
+        case IEEE80211_EVT_STA_ASSOC_DONE:
+            interface->postMessage(APPLE80211_M_ASSOC_DONE, NULL, 0, 0);
+            break;
+        case IEEE80211_EVT_STA_DEAUTH:
+            /* Reason 34 (AP low-ack deauth) is handled transparently by the
+             * fast re-auth + link-down guard in setLinkStatus(); telling
+             * airportd would make it DISASSOCIATE our freshly recovered
+             * link and force a full 5s scan. */
+            if (ic->ic_deauth_reason == 34)
+                break;
+            interface->postMessage(APPLE80211_M_DEAUTH_RECEIVED, NULL, 0, 0);
+            break;
+        default:
+            break;
+    }
+}
+
+void AirportMtk7922::watchdogAction(IOTimerEventSource *timer)
+{
+    struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+    (*ifp->if_watchdog)(ifp);
+    watchdogTimer->setTimeoutMS(kWatchDogTimerPeriod);
+}
+
+/* P5: adaptive RX/scan poll tick: 2ms when idle, 100us when work was done
+ * (interrupts masked; drive RX rings by polling).  Note: 500us idle poll
+ * was tested 2026-12-23 and lowered TCP throughput (~1.5 -> 0.5 MB/s) while
+ * ping RTT was unchanged; keep 2ms. */
+void AirportMtk7922::rxPollAction(IOTimerEventSource *timer)
+{
+    int work = 0;
+    if (fHalService)
+        work = fHalService->pollRx();
+    if (fGuardLinkDown) {
+        uint64_t now = mach_absolute_time();
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(now >= fGuardLinkDownTick ?
+                                    now - fGuardLinkDownTick : 0, &ns);
+        if (ns > 800000000ULL) {
+            struct ieee80211com *ic = fHalService ?
+                fHalService->get80211Controller() : NULL;
+            fGuardLinkDown = false;
+            bool recovered = ic != NULL && ic->ic_state == IEEE80211_S_RUN &&
+                             ic->ic_bss != NULL && ic->ic_bss->ni_port_valid;
+            if (!recovered && ic != NULL && fNetIf != NULL) {
+                struct _ifnet *ifq = &ic->ic_ac.ac_if;
+#ifdef __PRIVATE_SPI__
+                if (bsdInterface) {
+                    bsdInterface->stopOutputThread();
+                    bsdInterface->flushOutputQueue();
+                }
+#endif
+                ifq_flush(&ifq->if_snd);
+                mq_purge(&ic->ic_mgtq);
+                getCommandGate()->runAction(setLinkStateGated,
+                    (void *)kIO80211NetworkLinkDown,
+                    (void *)(uintptr_t)fGuardedReason);
+            }
+        }
+    }
+    if (rxPollTimer) {
+        if (work > 0)
+            rxPollTimer->setTimeoutUS(100);
+        else if (gMtkIdlePollUs > 0)
+            rxPollTimer->setTimeoutUS((UInt32)gMtkIdlePollUs);
+        else
+            rxPollTimer->setTimeoutMS(1);
+    }
+}
+
+void AirportMtk7922::fakeScanDone(OSObject *owner, IOTimerEventSource *sender)
+{
+    UInt32 msg = 0;
+    AirportMtk7922 *that = (AirportMtk7922 *)owner;
+    /* P5 sleep/wake: never post IO80211 messages while the controller is
+     * powered down or still in a power transition.  A stale scan timer that
+     * fires after wake (before the interface is re-enabled) trapped inside
+     * IO80211Family postMessage. */
+    if (that->pmPowerState != kPowerStateOn || that->fNetIf == NULL ||
+        that->fHalService == NULL) {
+        that->fScanDoneWait = 0;
+        return;
+    }
+    MtkMwx *mx = OSDynamicCast(MtkMwx, that->fHalService);
+    if (mx != NULL && !mx->scanMsgAllowed()) {
+        that->fScanDoneWait = 0;
+        return;
+    }
+    /* P8: setSCAN_REQ() starts an associated background scan; keep SCAN_DONE
+     * deferred until the firmware bgscan has finished (bounded to 6s) so a
+     * single airportd/CoreWLAN/locationd scan reads the refreshed node tree
+     * instead of stale partial results. */
+    if (mx != NULL && mx->bgscanBusy() && that->fScanDoneWait < 60) {
+        that->fScanDoneWait++;
+        that->fScanDoneDefers++;
+        if (sender != NULL)
+            sender->setTimeoutMS(100);
+        return;
+    }
+    that->fScanDonePosts++;
+    {
+        char dg[80];
+        snprintf(dg, sizeof(dg), "defers=%u posts=%u last_wait=%u",
+                 (unsigned)that->fScanDoneDefers,
+                 (unsigned)that->fScanDonePosts,
+                 (unsigned)that->fScanDoneWait);
+        that->setProperty("MtkScanDoneDefer", dg);
+    }
+    that->fScanDoneWait = 0;
+    that->fNetIf->postMessage(APPLE80211_M_SCAN_DONE, &msg, 4, 0);
+}
+
+bool AirportMtk7922::init(OSDictionary *properties)
+{
+    XYLog("%s\n", __PRETTY_FUNCTION__);
+    bool ret = super::init(properties);
+    awdlSyncEnable = true;
+    power_state = 0;
+    fGuardLinkDown = false;
+    fGuardLinkDownTick = 0;
+    fGuardedReason = 0;
+    rxPollTimer = NULL;
+    scanSource = NULL;
+    fScanDoneWait = 0;
+    fScanDoneDefers = 0;
+    fScanDonePosts = 0;
+    powerOnThreadCall = NULL;
+    powerOffThreadCall = NULL;
+    powerWakeThreadCall = NULL;
+    pmPolicyMaker = NULL;
+    pmPowerState = kPowerStateOn;
+    memset(geo_location_cc, 0, sizeof(geo_location_cc));
+    return ret;
+}
+
+IOService* AirportMtk7922::probe(IOService *provider, SInt32 *score)
+{
+    XYLog("%s\n", __PRETTY_FUNCTION__);
+    MtkPCIEDeviceWrapper *wrapper = OSDynamicCast(MtkPCIEDeviceWrapper, provider);
+    if (!wrapper) {
+        XYLog("%s Not a MtkPCIEDeviceWrapper instance\n", __FUNCTION__);
+        return NULL;
+    }
+    pciNub = wrapper->pciNub;
+    fHalService = wrapper->fHalService;
+    if (!pciNub || !fHalService) {
+        XYLog("%s Not a valid MtkPCIEDeviceWrapper instance\n", __FUNCTION__);
+        return NULL;
+    }
+    return super::probe(provider, score);
+}
+
+#define LOWER32(x)  ((uint64_t)(x) & 0xffffffff)
+#define HIGHER32(x) ((uint64_t)(x) >> 32)
+
+bool AirportMtk7922::
+initCCLogs()
+{
+    CCPipeOptions driverLogOptions = { 0 };
+    driverLogOptions.pipe_type = 0;
+    driverLogOptions.log_data_type = 1;
+    driverLogOptions.pipe_size = 0x200000;
+    driverLogOptions.min_log_size_notify = 0xccccc;
+    driverLogOptions.notify_threshold = 1000;
+    strlcpy(driverLogOptions.file_name, "Mtk7922_Logs", sizeof(driverLogOptions.file_name));
+    snprintf(driverLogOptions.name, sizeof(driverLogOptions.name), "wlan%d", 0);
+    strlcpy(driverLogOptions.directory_name, "WiFi", sizeof(driverLogOptions.directory_name));
+    driverLogOptions.pad9 = 0x1000000;
+    driverLogOptions.pad10 = 2;
+    driverLogOptions.file_options = 0;
+    driverLogOptions.log_policy = 0;
+    driverLogPipe = CCPipe::withOwnerNameCapacity(this, "com.tomheaven.AirportMtk7922", "DriverLogs", &driverLogOptions);
+    XYLog("%s driverLogPipeRet %d\n", __FUNCTION__, driverLogPipe != NULL);
+    
+    memset(&driverLogOptions, 0, sizeof(driverLogOptions));
+    driverLogOptions.pipe_type = 0;
+    driverLogOptions.log_data_type = 0;
+    driverLogOptions.pipe_size = 0x200000;
+    driverLogOptions.min_log_size_notify = 0xccccc;
+    driverLogOptions.notify_threshold = 1000;
+    strlcpy(driverLogOptions.file_name, "AppleBCMWLAN_Datapath", sizeof(driverLogOptions.file_name));
+    strlcpy(driverLogOptions.directory_name, "WiFi", sizeof(driverLogOptions.directory_name));
+    driverLogOptions.pad9 = HIGHER32(0x202800000);
+    driverLogOptions.pad10 = LOWER32(0x202800000);
+    driverLogOptions.file_options = 0;
+    driverLogOptions.log_policy = 0;
+    driverDataPathPipe = CCPipe::withOwnerNameCapacity(this, "com.tomheaven.AirportMtk7922", "DatapathEvents", &driverLogOptions);
+    XYLog("%s driverDataPathPipeRet %d\n", __FUNCTION__, driverDataPathPipe != NULL);
+    
+    memset(&driverLogOptions, 0, sizeof(driverLogOptions));
+    driverLogOptions.pipe_type = 0x200000001;
+    driverLogOptions.log_data_type = 2;
+    strlcpy(driverLogOptions.file_name, "StateSnapshots", sizeof(driverLogOptions.file_name));
+    strlcpy(driverLogOptions.name, "0", sizeof(driverLogOptions.name));
+    strlcpy(driverLogOptions.directory_name, "WiFi", sizeof(driverLogOptions.directory_name));
+    driverLogOptions.pipe_size = 128;
+    driverSnapshotsPipe = CCPipe::withOwnerNameCapacity(this, "com.tomheaven.AirportMtk7922", "StateSnapshots", &driverLogOptions);
+    XYLog("%s driverSnapshotsPipeRet %d\n", __FUNCTION__, driverSnapshotsPipe != NULL);
+    
+    CCStreamOptions faultReportOptions = { 0 };
+    faultReportOptions.stream_type = 1;
+    faultReportOptions.console_level = 0xFFFFFFFFFFFFFFFF;
+    driverFaultReporter = CCStream::withPipeAndName(driverSnapshotsPipe, "FaultReporter", &faultReportOptions);
+    XYLog("%s driverFaultReporterRet %d\n", __FUNCTION__, driverFaultReporter != NULL);
+    return driverLogPipe && driverDataPathPipe && driverSnapshotsPipe && driverFaultReporter;
+}
+
+bool AirportMtk7922::start(IOService *provider)
+{
+    XYLog("%s\n", __PRETTY_FUNCTION__);
+    struct IOSkywalkEthernetInterface::RegistrationInfo registInfo;
+    int boot_value = 0;
+    /*
+     * P2：默认不发布 Wi-Fi/BSD 接口（publishIf=false）。原因：本 stub 曾先于 Intel
+     * AirportItlwm 注册并被 SystemConfiguration 固化为 en1（CoreWLAN 默认口），而
+     * 系统 Wi-Fi 菜单只扫默认口，stub 尚未实现扫描（setSCAN_REQ 返回 22）→ 表现为
+     * “扫不到任何网络”；延时 3 秒也改不了 NetworkInterfaces.plist 里已固化的
+     * en1↔IOPathMatch 映射。P2 阶段只做硬件 bring-up（IORegistry 的 Mtk* 属性照常
+     * 上报），不发布接口，Intel 网卡保持默认/唯一 Wi-Fi。启动参数 -mtkif 可强制发布
+     * 接口（P3 实现扫描后改为默认发布）。
+     */
+    /* P3：扫描已实现（net80211 节点树可由 getSCAN_RESULT 枚举）→ 默认发布接口；
+     * 调试时可用启动参数 -mtknone 关闭发布（回到仅 Intel 一个 Wi-Fi 口）。 */
+    bool publishIf = !PE_parse_boot_argn("-mtknone", &boot_value, sizeof(boot_value));
+
+    UInt8 builtIn = 0;
+    setProperty("built-in", OSData::withBytes(&builtIn, sizeof(builtIn)));
+    setProperty("DriverKitDriver", kOSBooleanFalse);
+    if (!super::start(provider)) {
+        return false;
+    }
+    pciNub->setBusMasterEnable(true);
+    pciNub->setIOEnable(true);
+    pciNub->setMemoryEnable(true);
+    /* (itlwm wrote PCI config byte 0x41 here — an Intel-specific register.
+     *  Removed for MT7922; P2 will add the MT7922-specific init.) */
+    if (pciNub->requestPowerDomainState(kIOPMPowerOn,
+                                        (IOPowerConnection *) getParentEntry(gIOPowerPlane), IOPMLowestState) != IOPMNoErr) {
+        super::stop(provider);
+        return false;
+    }
+    if (initPCIPowerManagment(pciNub) == false) {
+        super::stop(pciNub);
+        return false;
+    }
+    if (gMtkWorkloop == NULL) {
+        XYLog("No gMtkWorkloop!!\n");
+        super::stop(pciNub);
+        releaseAll();
+        return false;
+    }
+    gMtkCommandGate = IOCommandGate::commandGate(this, (IOCommandGate::Action)AirportMtk7922::tsleepHandler);
+    if (gMtkCommandGate == 0) {
+        XYLog("No command gate!!\n");
+        super::stop(pciNub);
+        releaseAll();
+        return false;
+    }
+    gMtkWorkloop->addEventSource(gMtkCommandGate);
+    const IONetworkMedium *primaryMedium;
+    if (!createMediumTables(&primaryMedium) ||
+        !setCurrentMedium(primaryMedium) || !setSelectedMedium(primaryMedium)) {
+        XYLog("setup medium fail\n");
+        releaseAll();
+        return false;
+    }
+    fHalService->initWithController(this, gMtkWorkloop, gMtkCommandGate);
+    fHalService->get80211Controller()->ic_event_handler = eventHandler;
+    
+    if (PE_parse_boot_argn("-novht", &boot_value, sizeof(boot_value)))
+        fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_NOVHT;
+    if (PE_parse_boot_argn("-noht40", &boot_value, sizeof(boot_value)))
+        fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_NOHT40;
+    
+    if (!fHalService->attach(pciNub)) {
+        XYLog("attach fail\n");
+        super::stop(pciNub);
+        releaseAll();
+        return false;
+    }
+    if (!publishIf) {
+        setProperty("MtkInterface", "disabled-p2");
+        XYLog("%s: P2: Wi-Fi interface publishing disabled (-mtkif not set); Intel keeps default Wi-Fi\n",
+              __FUNCTION__);
+        registerService();
+        return true;
+    }
+    setProperty("MtkInterface", "enabled");
+    fWatchdogWorkLoop = IOWorkLoop::workLoop();
+    if (fWatchdogWorkLoop == NULL) {
+        XYLog("init watchdog workloop fail\n");
+        fHalService->detach(pciNub);
+        super::stop(pciNub);
+        releaseAll();
+        return false;
+    }
+    watchdogTimer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &AirportMtk7922::watchdogAction));
+    if (!watchdogTimer) {
+        XYLog("init watchdog fail\n");
+        fHalService->detach(pciNub);
+        super::stop(pciNub);
+        releaseAll();
+        return false;
+    }
+    fWatchdogWorkLoop->addEventSource(watchdogTimer);
+    rxPollTimer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &AirportMtk7922::rxPollAction));
+    if (!rxPollTimer) {
+        XYLog("init rxPollTimer fail\n");
+        fHalService->detach(pciNub);
+        super::stop(pciNub);
+        releaseAll();
+        return false;
+    }
+    fWatchdogWorkLoop->addEventSource(rxPollTimer);
+    scanSource = IOTimerEventSource::timerEventSource(this, &fakeScanDone);
+    gMtkWorkloop->addEventSource(scanSource);
+    scanSource->enable();
+
+    fNetIf = new AirportMtk7922SkywalkInterface;
+    if (!fNetIf->init(this)) {
+        XYLog("Skywalk interface init fail\n");
+        super::stop(provider);
+        releaseAll();
+        return false;
+    }
+    fNetIf->setInterfaceRole(1);
+    fNetIf->setInterfaceId(1);
+    
+    if (!initCCLogs()) {
+        XYLog("CCLog init fail\n");
+        super::stop(provider);
+        releaseAll();
+        return false;
+    }
+    if (!fNetIf->attach(this)) {
+        XYLog("attach to service fail\n");
+        super::stop(provider);
+        releaseAll();
+        return false;
+    }
+    if (!attachInterface(fNetIf, this)) {
+        XYLog("attach to interface fail\n");
+        super::stop(provider);
+        releaseAll();
+        return false;
+    }
+    if (!IONetworkController::attachInterface((IONetworkInterface **)&bsdInterface, true)) {
+        XYLog("attach to IONetworkController interface fail\n");
+        super::stop(provider);
+        releaseAll();
+        return false;
+    }
+    memset(&registInfo, 0, sizeof(registInfo));
+    if (!fNetIf->initRegistrationInfo(&registInfo, 1, sizeof(registInfo))) {
+        XYLog("initRegistrationInfo fail\n");
+        super::stop(provider);
+        releaseAll();
+        return false;
+    }
+    if (!fNetIf->initRegistrationInfo(&registInfo, 1, sizeof(registInfo))) {
+        XYLog("initRegistrationInfo fail\n");
+        super::stop(provider);
+        releaseAll();
+        return false;
+    }
+    fNetIf->mExpansionData->fRegistrationInfo = (struct IOSkywalkNetworkInterface::RegistrationInfo *)IOMalloc(sizeof(struct IOSkywalkNetworkInterface::RegistrationInfo));
+    fNetIf->mExpansionData2->fRegistrationInfo = (struct IOSkywalkEthernetInterface::RegistrationInfo *)IOMalloc(sizeof(struct IOSkywalkEthernetInterface::RegistrationInfo));
+    memcpy(fNetIf->mExpansionData->fRegistrationInfo, &registInfo, sizeof(registInfo));
+    memcpy(fNetIf->mExpansionData2->fRegistrationInfo, &registInfo, sizeof(registInfo));
+    if (fNetIf->getInterfaceRole() == 1)
+        fNetIf->deferBSDAttach(true);
+    fNetIf->start(this);
+    
+    setLinkStatus(kIONetworkLinkValid);
+    if (TAILQ_EMPTY(&fHalService->get80211Controller()->ic_ess))
+        fHalService->get80211Controller()->ic_flags |= IEEE80211_F_AUTO_JOIN;
+    registerService();
+    return true;
+}
+
+void AirportMtk7922::stop(IOService *provider)
+{
+    XYLog("%s\n", __PRETTY_FUNCTION__);XYLog("%s\n", __PRETTY_FUNCTION__);
+    struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+    super::stop(provider);
+    if (bsdInterface != NULL)
+        disableAdapter(bsdInterface);
+    setLinkStatus(kIONetworkLinkValid);
+    fHalService->detach(pciNub);
+    ether_ifdetach(ifp);
+    if (fNetIf != NULL) {
+        detachInterface(fNetIf, true);
+        OSSafeReleaseNULL(fNetIf);
+    }
+    releaseAll();
+}
+
+void AirportMtk7922::free()
+{
+    XYLog("%s\n", __PRETTY_FUNCTION__);
+    if (fHalService != NULL) {
+        fHalService->release();
+        fHalService = NULL;
+    }
+    if (syncFrameTemplate != NULL && syncFrameTemplateLength > 0) {
+        IOFree(syncFrameTemplate, syncFrameTemplateLength);
+        syncFrameTemplateLength = 0;
+        syncFrameTemplate = NULL;
+    }
+    if (roamProfile != NULL) {
+        IOFree(roamProfile, sizeof(struct apple80211_roam_profile_band_data));
+        roamProfile = NULL;
+    }
+    if (btcProfile != NULL) {
+        IOFree(btcProfile, sizeof(struct apple80211_btc_profiles_data));
+        btcProfile = NULL;
+    }
+    super::free();
+}
+
+bool AirportMtk7922::createWorkQueue()
+{
+    XYLog("%s %d\n", __FUNCTION__, gMtkWorkloop != 0);
+    return gMtkWorkloop != 0;
+}
+
+IO80211WorkQueue *AirportMtk7922::getWorkQueue()
+{
+    return gMtkWorkloop;
+}
+
+void *AirportMtk7922::getFaultReporterFromDriver()
+{
+    return driverFaultReporter;
+}
+
+IOReturn AirportMtk7922::enable(IO80211SkywalkInterface *netif)
+{
+    XYLog("%s\n", __PRETTY_FUNCTION__);
+    super::enable(netif);
+    gMtkCommandGate->enable();
+    if (power_state)
+        enableAdapter(bsdInterface);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922::disable(IO80211SkywalkInterface *netif)
+{
+    XYLog("%s\n", __PRETTY_FUNCTION__);
+    super::disable(netif);
+    setLinkStatus(kIONetworkLinkValid);
+    return kIOReturnSuccess;
+}
+
+bool AirportMtk7922::configureInterface(IONetworkInterface *netif)
+{
+    IONetworkData *nd;
+    struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+    
+    if (super::configureInterface(netif) == false) {
+        XYLog("super failed\n");
+        return false;
+    }
+    
+    nd = netif->getParameter(kIONetworkStatsKey);
+    if (!nd || !(fpNetStats = (IONetworkStats *)nd->getBuffer())) {
+        XYLog("network statistics buffer unavailable?\n");
+        return false;
+    }
+    ifp->netStat = fpNetStats;
+    ether_ifattach(ifp, OSDynamicCast(IOEthernetInterface, netif));
+    fpNetStats->collisions = 0;
+#ifdef __PRIVATE_SPI__
+    netif->configureOutputPullModel(fHalService->getDriverInfo()->getTxQueueSize(), 0, 0, IOEthernetInterface::kOutputPacketSchedulingModelNormal, 0);
+#endif
+    
+    return true;
+}
+
+IONetworkInterface *AirportMtk7922::createInterface()
+{
+    AirportMtk7922EthernetInterface *netif = new AirportMtk7922EthernetInterface;
+    if (!netif)
+        return NULL;
+    if (!netif->initWithSkywalkInterfaceAndProvider(this, fNetIf)) {
+        netif->release();
+        return NULL;
+    }
+    return netif;
+}
+
+bool AirportMtk7922::createMediumTables(const IONetworkMedium **primary)
+{
+    IONetworkMedium    *medium;
+
+    OSDictionary *mediumDict = OSDictionary::withCapacity(2);
+    if (mediumDict == NULL) {
+        XYLog("Cannot allocate OSDictionary\n");
+        return false;
+    }
+    
+    medium = IONetworkMedium::medium(kIOMediumIEEE80211, 54000000);
+    IONetworkMedium::addMedium(mediumDict, medium);
+    medium->release();
+    if (primary) {
+        *primary = medium;
+    }
+    medium = IONetworkMedium::medium(kIOMediumIEEE80211None, 0);
+    IONetworkMedium::addMedium(mediumDict, medium);
+    medium->release();
+    
+    bool result = publishMediumDictionary(mediumDict);
+    if (!result) {
+        XYLog("Cannot publish medium dictionary!\n");
+    }
+
+    mediumDict->release();
+    return result;
+}
+
+IOReturn AirportMtk7922::selectMedium(const IONetworkMedium *medium) {
+    setSelectedMedium(medium);
+    return kIOReturnSuccess;
+}
+
+bool AirportMtk7922::
+setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed, OSData * data)
+{
+    struct ieee80211com *ic = fHalService->get80211Controller();
+    struct _ifnet *ifq = &ic->ic_ac.ac_if;
+    if (status == currentStatus) {
+        return true;
+    }
+    bool up = (status & kIONetworkLinkActive) != 0;
+    if (up && fGuardLinkDown) {
+        /* Fast re-auth recovered before the guard expired: hide the brief
+         * RUN→AUTH→ASSOC→RUN flap from IO80211/airportd, otherwise airportd
+         * reacts to the down event by issuing DISASSOCIATE and forcing a
+         * full 5s scan right after our ~150ms re-association. */
+        fGuardLinkDown = false;
+        bool ret0 = super::setLinkStatus(status, activeMedium, speed, data);
+        currentStatus = status;
+        return ret0;
+    }
+    if (!up && !(status & kIONetworkLinkNoNetworkChange) && fNetIf != NULL &&
+        ic->ic_opmode == IEEE80211_M_STA && ic->ic_deauth_reason == 34) {
+        /* AP reason-34 deauth while associated: guard the link-down
+         * notification for 800ms.  rxPollAction() reports the down only if
+         * the link has not recovered by then. */
+        fGuardLinkDown = true;
+        fGuardLinkDownTick = mach_absolute_time();
+        fGuardedReason = ic->ic_deauth_reason;
+        bool ret0 = super::setLinkStatus(status, activeMedium, speed, data);
+        currentStatus = status;
+        return ret0;
+    }
+    bool ret = super::setLinkStatus(status, activeMedium, speed, data);
+    currentStatus = status;
+    if (fNetIf) {
+        if (status & kIONetworkLinkActive) {
+#ifdef __PRIVATE_SPI__
+            bsdInterface->startOutputThread();
+#endif
+            getCommandGate()->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkUp, (void *)0);
+//            fNetIf->setLinkQualityMetric(100);
+        } else if (!(status & kIONetworkLinkNoNetworkChange)) {
+#ifdef __PRIVATE_SPI__
+            bsdInterface->stopOutputThread();
+            bsdInterface->flushOutputQueue();
+#endif
+            ifq_flush(&ifq->if_snd);
+            mq_purge(&ic->ic_mgtq);
+            getCommandGate()->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkDown, (void *)ic->ic_deauth_reason);
+        }
+    }
+    return ret;
+}
+
+IOReturn AirportMtk7922::
+setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3)
+{
+    AirportMtk7922 *that = OSDynamicCast(AirportMtk7922, target);
+    IOReturn ret = that->fNetIf->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
+    that->fNetIf->setRunningState((IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
+    that->fNetIf->postMessage(APPLE80211_M_LINK_CHANGED, NULL, 0, false);
+    that->fNetIf->postMessage(APPLE80211_M_BSSID_CHANGED, NULL, 0, false);
+    that->fNetIf->postMessage(APPLE80211_M_SSID_CHANGED, NULL, 0, false);
+    if ((IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp) {
+        that->fNetIf->reportLinkStatus(3, 0x80);
+    } else {
+        that->fNetIf->reportLinkStatus(1, 0);
+    }
+    that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
+    return ret;
+}
+
+#ifdef __PRIVATE_SPI__
+IOReturn AirportMtk7922::outputStart(IONetworkInterface *interface, IOOptionBits options)
+{
+    struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+    mbuf_t m = NULL;
+    if (ifq_is_oactive(&ifp->if_snd))
+        return kIOReturnNoResources;
+    while (kIOReturnSuccess == interface->dequeueOutputPackets(1, &m)) {
+        if (outputPacket(m, NULL)!= kIOReturnOutputSuccess ||
+            ifq_is_oactive(&ifp->if_snd))
+            return kIOReturnNoResources;
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922::networkInterfaceNotification(
+                    IONetworkInterface * interface,
+                    uint32_t              type,
+                    void *                  argument )
+{
+    XYLog("%s\n", __FUNCTION__);
+    return kIOReturnSuccess;
+}
+#endif
+
+extern const char* hexdump(uint8_t *buf, size_t len);
+
+UInt32 AirportMtk7922::outputPacket(mbuf_t m, void *param)
+{
+//    XYLog("%s\n", __FUNCTION__);
+    IOReturn ret = kIOReturnOutputSuccess;
+    struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+    
+    if (fHalService->get80211Controller()->ic_state != IEEE80211_S_RUN || ifp->if_snd.queue == NULL) {
+        if (m && mbuf_type(m) != MBUF_TYPE_FREE)
+            freePacket(m);
+        return kIOReturnOutputDropped;
+    }
+    if (m == NULL) {
+        XYLog("%s m==NULL!!\n", __FUNCTION__);
+        ifp->netStat->outputErrors++;
+        ret = kIOReturnOutputDropped;
+    }
+    if (!(mbuf_flags(m) & MBUF_PKTHDR) ){
+        XYLog("%s pkthdr is NULL!!\n", __FUNCTION__);
+        ifp->netStat->outputErrors++;
+        freePacket(m);
+        ret = kIOReturnOutputDropped;
+    }
+    if (mbuf_type(m) == MBUF_TYPE_FREE) {
+        XYLog("%s mbuf is FREE!!\n", __FUNCTION__);
+        ifp->netStat->outputErrors++;
+        ret = kIOReturnOutputDropped;
+    }
+    size_t len = mbuf_len(m);
+    ether_header_t *eh = (ether_header_t *)mbuf_data(m);
+    if (len >= sizeof(ether_header_t) && eh->ether_type == htons(ETHERTYPE_PAE)) { // EAPOL packet
+        const char* dump = hexdump((uint8_t*)mbuf_data(m), len);
+        XYLog("output EAPOL packet, len: %zu, data: %s\n", len, dump ? dump : "Failed to allocate memory");
+        if (dump)
+            IOFree((void*)dump, 3 * len + 1);
+    }
+    if (!ifp->if_snd.queue->lockEnqueue(m)) {
+        freePacket(m);
+        ret = kIOReturnOutputDropped;
+    }
+    (*ifp->if_start)(ifp);
+    return ret;
+}
+
+const OSString * AirportMtk7922::newVendorString() const
+{
+    return OSString::withCString("Apple");
+}
+
+const OSString * AirportMtk7922::newModelString() const
+{
+    return OSString::withCString(fHalService->getDriverInfo()->getFirmwareName());
+}
+
+IOReturn AirportMtk7922::getHardwareAddress(IOEthernetAddress *addrP)
+{
+    if (IEEE80211_ADDR_EQ(etheranyaddr, fHalService->get80211Controller()->ic_myaddr))
+        return kIOReturnError;
+    else {
+        IEEE80211_ADDR_COPY(addrP, fHalService->get80211Controller()->ic_myaddr);
+        return kIOReturnSuccess;
+    }
+}
+
+IOReturn AirportMtk7922::setHardwareAddress(const void *addrP, UInt32 addrBytes)
+{
+    if (!fNetIf || !addrP)
+        return kIOReturnError;
+    if_setlladdr(&fHalService->get80211Controller()->ic_ac.ac_if, (const UInt8 *)addrP);
+    if (fHalService->get80211Controller()->ic_state > IEEE80211_S_INIT) {
+        fHalService->disable(bsdInterface);
+        fHalService->enable(bsdInterface);
+    }
+    return kIOReturnSuccess;
+}
+
+UInt32 AirportMtk7922::getFeatures() const
+{
+    return fHalService->getDriverInfo()->supportedFeatures();
+}
+
+IOReturn AirportMtk7922::setPromiscuousMode(IOEnetPromiscuousMode mode)
+{
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922::setMulticastMode(IOEnetMulticastMode mode)
+{
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922::setMulticastList(IOEthernetAddress* addr, UInt32 len)
+{
+    return fHalService->getDriverController()->setMulticastList(addr, len);
+}
+
+IOReturn AirportMtk7922::getPacketFilters(const OSSymbol *group, UInt32 *filters) const
+{
+    IOReturn    rtn = kIOReturnSuccess;
+    if (group == gIOEthernetWakeOnLANFilterGroup && magicPacketSupported)
+        *filters = kIOEthernetWakeOnMagicPacket;
+    else if (group == gIONetworkFilterGroup)
+        *filters = kIOPacketFilterMulticast | kIOPacketFilterPromiscuous;
+    else
+        rtn = IOEthernetController::getPacketFilters(group, filters);
+    return rtn;
+}
+
+SInt32 AirportMtk7922::
+enableFeature(IO80211FeatureCode code, void *data)
+{
+    if (code == kIO80211Feature80211n) {
+        return 0;
+    }
+    return 102;
+}
+
+bool AirportMtk7922::getLogPipes(CCPipe**logPipe, CCPipe**eventPipe, CCPipe**snapshotsPipe)
+{
+    bool ret = false;
+    if (logPipe) {
+        *logPipe = driverLogPipe;
+        ret = true;
+    }
+    if (eventPipe) {
+        *eventPipe = driverDataPathPipe;
+        ret = true;
+    }
+    if (snapshotsPipe) {
+        *snapshotsPipe = driverSnapshotsPipe;
+        ret = true;
+    }
+    return ret;
+}
+
+#define APPLE80211_CAPA_AWDL_FEATURE_AUTO_UNLOCK    0x00000004
+#define APPLE80211_CAPA_AWDL_FEATURE_WOW            0x00000080
+
+IOReturn AirportMtk7922::
+getCARD_CAPABILITIES(OSObject *object,
+                                     struct apple80211_capability_data *cd)
+{
+    uint32_t caps = fHalService->get80211Controller()->ic_caps;
+    memset(cd, 0, sizeof(struct apple80211_capability_data));
+    
+    if (caps & IEEE80211_C_WEP)
+        cd->capabilities[0] |= 1 << APPLE80211_CAP_WEP;
+    if (caps & IEEE80211_C_RSN)
+        cd->capabilities[0] |= 1 << APPLE80211_CAP_TKIP | 1 << APPLE80211_CAP_AES_CCM;
+    // Disable not implemented capabilities
+    // if (caps & IEEE80211_C_PMGT)
+    //     cd->capabilities[0] |= 1 << APPLE80211_CAP_PMGT;
+    // if (caps & IEEE80211_C_IBSS)
+    //     cd->capabilities[0] |= 1 << APPLE80211_CAP_IBSS;
+    // if (caps & IEEE80211_C_HOSTAP)
+    //     cd->capabilities[0] |= 1 << APPLE80211_CAP_HOSTAP;
+    // AES not enabled, like on Apple cards
+    
+    if (caps & IEEE80211_C_SHSLOT)
+        cd->capabilities[1] |= 1 << (APPLE80211_CAP_SHSLOT - 8);
+    if (caps & IEEE80211_C_SHPREAMBLE)
+        cd->capabilities[1] |= 1 << (APPLE80211_CAP_SHPREAMBLE - 8);
+    if (caps & IEEE80211_C_RSN)
+        cd->capabilities[1] |= 1 << (APPLE80211_CAP_WPA1 - 8) | 1 << (APPLE80211_CAP_WPA2 - 8) | 1 << (APPLE80211_CAP_TKIPMIC - 8);
+    // Disable not implemented capabilities
+    // if (caps & IEEE80211_C_TXPMGT)
+    //     cd->capabilities[1] |= 1 << (APPLE80211_CAP_TXPMGT - 8);
+    // if (caps & IEEE80211_C_MONITOR)
+    //     cd->capabilities[1] |= 1 << (APPLE80211_CAP_MONITOR - 8);
+    // WPA not enabled, like on Apple cards
+
+    cd->version = APPLE80211_VERSION;
+    cd->capabilities[2] = 0xFF; // BURST, WME, SHORT_GI_40MHZ, SHORT_GI_20MHZ, WOW, TSN, ?, ?
+    cd->capabilities[3] = 0x2B;
+    cd->capabilities[5] = 0x40;
+    cd->capabilities[6] = (
+//                           1 |    //MFP capable
+                           0x8 |
+                           0x4 |
+                           0x80
+                           );
+    *(uint16_t *)&cd->capabilities[8] = 0x201;
+//
+//    cd->capabilities[2] |= 0x10;
+//    cd->capabilities[5] |= 0x1;
+//
+//    cd->capabilities[2] |= 0x2;
+//
+//    cd->capabilities[3] |= 0x20;
+//
+//    cd->capabilities[0] |= 0x80;
+//
+//    cd->capabilities[3] |= 0x80;
+//    cd->capabilities[4] |= 0x4;
+//
+//    cd->capabilities[4] |= 0x1;
+//    cd->capabilities[3] |= 0x1;
+//    cd->capabilities[6] |= 0x8;
+//
+//    cd->capabilities[3] |= 3;
+//    cd->capabilities[4] |= 2;
+//    cd->capabilities[6] |= 0x10;
+//    cd->capabilities[5] |= 0x20;
+//    cd->capabilities[5] |= 0x80;
+//
+//    if (cd->capabilities[6] & 0x20) {
+//        cd->capabilities[2] |= 8;
+//    }
+//    cd->capabilities[5] |= 8;
+//    cd->capabilities[8] |= 2;
+//
+//    cd->capabilities[11] |= (2 | 4 | 8 | 0x10 | 0x20 | 0x40 | 0x80);
+    
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922::
+getDRIVER_VERSION(OSObject *object,
+                                  struct apple80211_version_data *hv)
+{
+    if (!hv)
+        return kIOReturnError;
+    hv->version = APPLE80211_VERSION;
+    snprintf(hv->string, sizeof(hv->string), "AirportMtk7922: %s%s fw: %s", AIRPORT_MTK7922_VERSION, GIT_COMMIT, fHalService->getDriverInfo()->getFirmwareVersion());
+    hv->string_len = strlen(hv->string);
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922::
+getHARDWARE_VERSION(OSObject *object,
+                                    struct apple80211_version_data *hv)
+{
+    if (!hv)
+        return kIOReturnError;
+    hv->version = APPLE80211_VERSION;
+    strncpy(hv->string, fHalService->getDriverInfo()->getFirmwareVersion(), sizeof(hv->string));
+    hv->string_len = strlen(fHalService->getDriverInfo()->getFirmwareVersion());
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922::
+getCOUNTRY_CODE(OSObject *object,
+                                struct apple80211_country_code_data *cd)
+{
+    char user_override_cc[3];
+    const char *cc_fw = fHalService->getDriverInfo()->getFirmwareCountryCode();
+    bool fw_unknown;
+    const char *cc;
+
+    if (!cd)
+        return kIOReturnError;
+    cd->version = APPLE80211_VERSION;
+    memset(user_override_cc, 0, sizeof(user_override_cc));
+    PE_parse_boot_argn("mtk7922_cc", user_override_cc, 3);
+    /* P8: HAL now reports the AP 802.11d Country IE when learned; "00"/"ZZ"
+     * still mean unknown and fall back to geo_location_cc. */
+    fw_unknown = cc_fw == NULL || cc_fw[0] == '\0' ||
+                 (cc_fw[0] == '0' && cc_fw[1] == '0') ||
+                 (cc_fw[0] == 'Z' && cc_fw[1] == 'Z');
+    /* user_override_cc > firmware/AP cc > geo_location_cc */
+    if (user_override_cc[0])
+        cc = user_override_cc;
+    else if (!fw_unknown)
+        cc = cc_fw;
+    else if (geo_location_cc[0])
+        cc = geo_location_cc;
+    else
+        cc = cc_fw;
+    strncpy((char*)cd->cc, cc, sizeof(cd->cc));
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922::
+setCOUNTRY_CODE(OSObject *object, struct apple80211_country_code_data *data)
+{
+    XYLog("%s cc=%s\n", __FUNCTION__, data->cc);
+    if (data && data->cc[0] != 120 && data->cc[0] != 88) {
+        memcpy(geo_location_cc, data->cc, sizeof(geo_location_cc));
+        fNetIf->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, NULL, 0, 0);
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922::
+getPOWER(OSObject *object,
+                         struct apple80211_power_data *pd)
+{
+    if (!pd)
+        return kIOReturnError;
+    pd->version = APPLE80211_VERSION;
+    pd->num_radios = 4;
+    pd->power_state[0] = power_state;
+    pd->power_state[1] = power_state;
+    pd->power_state[2] = power_state;
+    pd->power_state[3] = power_state;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922::
+setPOWER(OSObject *object,
+                         struct apple80211_power_data *pd)
+{
+    if (!pd)
+        return kIOReturnError;
+    IOLog("AirportMtk7922: setPOWER: num_radios[%d]  power_state(0:%u  1:%u  2:%u  3:%u)\n", pd->num_radios, pd->power_state[0], pd->power_state[1], pd->power_state[2], pd->power_state[3]);
+    if (pd->num_radios > 0) {
+        bool isRunning = (fHalService->get80211Controller()->ic_ac.ac_if.if_flags & (IFF_UP | IFF_RUNNING)) != 0;
+        if (pd->power_state[0] == 0) {
+            changePowerStateToPriv(1);
+            if (isRunning) {
+                net80211_ifstats(fHalService->get80211Controller());
+                disableAdapter(bsdInterface);
+            }
+        } else {
+            changePowerStateToPriv(2);
+            if (!isRunning)
+                enableAdapter(bsdInterface);
+        }
+        power_state = (pd->power_state[0]);
+    }
+    
+    return kIOReturnSuccess;
+}
+
+SInt32 AirportMtk7922::apple80211_ioctl(IO80211SkywalkInterface *interface,unsigned long cmd,void *data, bool b1, bool b2)
+{
+    if (!ml_at_interrupt_context())
+        XYLog("%s cmd: %s b1: %d b2: %d\n", __FUNCTION__, convertApple80211IOCTLToString((unsigned int)cmd), b1, b2);
+    return super::apple80211_ioctl(interface, cmd, data, b1, b2);
+}
+
+SInt32 AirportMtk7922::apple80211SkywalkRequest(UInt request,int cmd,IO80211SkywalkInterface *interface,void *data)
+{
+    if (!ml_at_interrupt_context())
+        XYLog("%s 1 cmd: %s request: %d\n", __FUNCTION__, convertApple80211IOCTLToString(cmd), request);
+    return kIOReturnUnsupported;
+}
+
+SInt32 AirportMtk7922::apple80211SkywalkRequest(UInt request,int cmd,IO80211SkywalkInterface *interface,void *data,void *)
+{
+    if (!ml_at_interrupt_context())
+        XYLog("%s 2 cmd: %s request: %d\n", __FUNCTION__, convertApple80211IOCTLToString(cmd), request);
+    return kIOReturnUnsupported;
+}
+
+IOReturn AirportMtk7922::enableAdapter(IONetworkInterface *netif)
+{
+    fHalService->enable(netif);
+    watchdogTimer->setTimeoutMS(kWatchDogTimerPeriod);
+    watchdogTimer->enable();
+    if (rxPollTimer) {
+        rxPollTimer->setTimeoutMS(1);
+        rxPollTimer->enable();
+    }
+    return kIOReturnSuccess;
+}
+
+void AirportMtk7922::disableAdapter(IONetworkInterface *netif)
+{
+    /* P5 sleep/wake/power-off: cancel every deferred scan/result timer so
+     * nothing can call into IO80211 while the device is powered down or
+     * mid power transition (wake crash in IO80211Family postMessage). */
+    if (scanSource) {
+        scanSource->cancelTimeout();
+        scanSource->disable();
+    }
+    fScanDoneWait = 0;
+    fNextNodeToSend = NULL;
+    fScanResultWrapping = false;
+    if (rxPollTimer) {
+        rxPollTimer->cancelTimeout();
+        rxPollTimer->disable();
+    }
+    watchdogTimer->cancelTimeout();
+    watchdogTimer->disable();
+    fHalService->disable(netif);
+}
+
+IOReturn AirportMtk7922::
+tsleepHandler(OSObject* owner, void* arg0, void* arg1, void* arg2, void* arg3)
+{
+    AirportMtk7922* dev = OSDynamicCast(AirportMtk7922, owner);
+    if (dev == 0)
+        return kIOReturnError;
+    
+    if (arg1 == 0) {
+        if (gMtkCommandGate->commandSleep(arg0, THREAD_INTERRUPTIBLE) == THREAD_AWAKENED)
+            return kIOReturnSuccess;
+        else
+            return kIOReturnTimeout;
+    } else {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline((*(int*)arg1), kNanosecondScale, reinterpret_cast<uint64_t*> (&deadline));
+        if (gMtkCommandGate->commandSleep(arg0, deadline, THREAD_INTERRUPTIBLE) == THREAD_AWAKENED)
+            return kIOReturnSuccess;
+        else
+            return kIOReturnTimeout;
+    }
+}
+
+bool AirportMtk7922::initPCIPowerManagment(IOPCIDevice *provider)
+{
+    UInt16 reg16;
+
+    reg16 = provider->configRead16(kIOPCIConfigCommand);
+
+    reg16 |= ( kIOPCICommandBusMaster       |
+               kIOPCICommandMemorySpace     |
+               kIOPCICommandMemWrInvalidate );
+
+    reg16 &= ~kIOPCICommandIOSpace;  // disable I/O space
+
+    provider->configWrite16( kIOPCIConfigCommand, reg16 );
+    provider->findPCICapability(kIOPCIPowerManagementCapability,
+                                &pmPCICapPtr);
+    if (pmPCICapPtr) {
+        UInt16 pciPMCReg = provider->configRead32( pmPCICapPtr ) >> 16;
+        if (pciPMCReg & kPCIPMCPMESupportFromD3Cold)
+            magicPacketSupported = true;
+        provider->configWrite16((pmPCICapPtr + 4), 0x8000 );
+        IOSleep(10);
+    }
+    return true;
+}
+
+static IOPMPowerState powerStateArray[kPowerStateCount] =
+{
+    {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}
+};
+
+void AirportMtk7922::unregistPM()
+{
+    if (powerOffThreadCall) {
+        thread_call_free(powerOffThreadCall);
+        powerOffThreadCall = NULL;
+    }
+    if (powerOnThreadCall) {
+        thread_call_free(powerOnThreadCall);
+        powerOnThreadCall = NULL;
+    }
+    if (powerWakeThreadCall) {
+        thread_call_free(powerWakeThreadCall);
+        powerWakeThreadCall = NULL;
+    }
+}
+
+IOReturn AirportMtk7922::setPowerState(unsigned long powerStateOrdinal, IOService *policyMaker)
+{
+    IOReturn result = IOPMAckImplied;
+    
+    if (pmPowerState == powerStateOrdinal)
+        return result;
+    switch (powerStateOrdinal) {
+        case kPowerStateOff:
+            if (powerOffThreadCall) {
+                retain();
+                if (thread_call_enter(powerOffThreadCall))
+                    release();
+                result = 5000000;
+            }
+            break;
+        case kPowerStateOn:
+            if (powerOnThreadCall) {
+                retain();
+                if (thread_call_enter(powerOnThreadCall))
+                    release();
+                result = 5000000;
+            }
+            break;
+            
+        default:
+            break;
+    }
+    return result;
+}
+
+IOReturn AirportMtk7922::setWakeOnMagicPacket(bool active)
+{
+    magicPacketEnabled = active;
+    return kIOReturnSuccess;
+}
+
+static void handleSetPowerStateOff(thread_call_param_t param0,
+                             thread_call_param_t param1)
+{
+    AirportMtk7922 *self = (AirportMtk7922 *)param0;
+
+    if (param1 == 0)
+    {
+        self->getCommandGate()->runAction((IOCommandGate::Action)
+                                           handleSetPowerStateOff,
+                                           (void *) 1);
+    }
+    else
+    {
+        self->setPowerStateOff();
+        self->release();
+    }
+}
+
+static void handleSetPowerStateOn(thread_call_param_t param0,
+                            thread_call_param_t param1)
+{
+    AirportMtk7922 *self = (AirportMtk7922 *) param0;
+
+    if (param1 == 0)
+    {
+        self->getCommandGate()->runAction((IOCommandGate::Action)
+                                           handleSetPowerStateOn,
+                                           (void *) 1);
+    }
+    else
+    {
+        self->setPowerStateOn();
+        self->release();
+    }
+}
+
+static void handleWakeReconnect(thread_call_param_t param0,
+                                thread_call_param_t param1)
+{
+    AirportMtk7922 *self = (AirportMtk7922 *)param0;
+
+    if (param1 == 0) {
+        self->getCommandGate()->runAction((IOCommandGate::Action)
+                                          handleWakeReconnect,
+                                          (void *)1);
+    } else {
+        self->wakeReconnect();
+        self->release();
+    }
+}
+
+IOReturn AirportMtk7922::registerWithPolicyMaker(IOService *policyMaker)
+{
+    IOReturn ret;
+
+    pmPowerState = kPowerStateOn;
+    pmPolicyMaker = policyMaker;
+
+    powerOffThreadCall = thread_call_allocate(
+                                            (thread_call_func_t)handleSetPowerStateOff,
+                                            (thread_call_param_t)this);
+    powerOnThreadCall  = thread_call_allocate(
+                                            (thread_call_func_t)handleSetPowerStateOn,
+                                              (thread_call_param_t)this);
+    powerWakeThreadCall = thread_call_allocate(
+                                            (thread_call_func_t)handleWakeReconnect,
+                                            (thread_call_param_t)this);
+    ret = pmPolicyMaker->registerPowerDriver(this,
+                                             powerStateArray,
+                                             kPowerStateCount);
+    return ret;
+}
+
+void AirportMtk7922::setPowerStateOff()
+{
+    XYLog("%s\n", __FUNCTION__);
+    pmPowerState = kPowerStateOff;
+    disableAdapter(bsdInterface);
+    pmPolicyMaker->acknowledgeSetPowerState();
+}
+
+void AirportMtk7922::wakeReconnect()
+{
+    if (pmPowerState != kPowerStateOn || fHalService == NULL ||
+        bsdInterface == NULL)
+        return;
+    struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+    bool isRunning = (ifp->if_flags & (IFF_UP | IFF_RUNNING)) != 0;
+    if (!isRunning) {
+        XYLog("%s: re-enable adapter after wake\n", __FUNCTION__);
+        enableAdapter(bsdInterface);
+    }
+}
+
+void AirportMtk7922::setPowerStateOn()
+{
+    XYLog("%s\n", __FUNCTION__);
+    pmPowerState = kPowerStateOn;
+    /* P5 sleep/wake: acknowledge IOPM first and run the reconnect (full hw
+     * scan + auth, several seconds) asynchronously on the command gate so
+     * wake handling is not blocked inside setPowerState and no stale
+     * scan/event state is posted during the power transition. */
+    if (pmPolicyMaker != NULL)
+        pmPolicyMaker->acknowledgeSetPowerState();
+    if (powerWakeThreadCall != NULL) {
+        retain();
+        if (thread_call_enter(powerWakeThreadCall))
+            release();
+    } else {
+        wakeReconnect();
+    }
+}

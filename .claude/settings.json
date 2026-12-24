@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(sh tools/build.sh:*)",
+      "Bash(sh tools/p1_autocheck.sh:*)",
+      "Bash(sh tools/deploy_usb.sh:*)",
+      "Bash(sh tools/auto_reboot.sh:*)",
+      "Bash(sh tools/verify_p1.sh:*)",
+      "Bash(sh fw/fetch_firmware.sh:*)",
+      "Bash(sh kext/scripts/fw_gen.sh:*)",
+      "Bash(python3 -I tools/:*)",
+      "Bash(diskutil list:*)",
+      "Bash(diskutil info:*)",
+      "Bash(kextstat:*)",
+      "Bash(ioreg:*)",
+      "Bash(log show:*)",
+      "Bash(plutil:*)",
+      "Bash(shasum:*)"
+    ]
+  }
+}

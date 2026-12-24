@@ -1,0 +1,56 @@
+#!/bin/sh
+# mtk7922-helper — AirportMtk7922 自动闭环唯一的 root 入口（由 sudoers 免密放行）。
+# 只提供三个受限动作：挂载/卸载 TomU100 优盘 EFI 分区、重启系统。
+# 安装位置: /usr/local/sbin/mtk7922-helper (root:wheel 0755)
+# 用法: sudo -n /usr/local/sbin/mtk7922-helper {mount-efi|unmount-efi|reboot|status}
+set -u
+
+# Resolve the EFI partition of the *external* disk holding the TomU100
+# volume.  The USB disk number changes between boots (e.g. disk3 -> disk4),
+# so never hardcode disk3s1: resolve it dynamically and refuse anything that
+# is not an External disk with a TomU100 volume.  MTK_EFI_DEV stays as an
+# explicit override for manual use.
+resolve_efi() {
+    if [ -n "${MTK_EFI_DEV:-}" ]; then
+        /bin/echo "$MTK_EFI_DEV"
+        return 0
+    fi
+    usb="$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk '/TomU100/ {print $NF; exit}')"
+    [ -n "$usb" ] || return 1
+    disk="$(/usr/sbin/diskutil info "$usb" 2>/dev/null | /usr/bin/awk -F': *' '/Part of Whole/ {print $2; exit}')"
+    [ -n "$disk" ] || return 1
+    loc="$(/usr/sbin/diskutil info "$disk" 2>/dev/null | /usr/bin/awk -F': *' '/Device Location/ {print $2; exit}')"
+    [ "$loc" = "External" ] || return 1
+    efi="$(/usr/sbin/diskutil list "$disk" 2>/dev/null | /usr/bin/awk '/EFI EFI/ {print $NF; exit}')"
+    case "$efi" in
+        disk[0-9]*s[0-9]*) /bin/echo "$efi"; return 0 ;;
+    esac
+    return 1
+}
+
+EFI_DEV="$(resolve_efi || true)"
+case "${1:-}" in
+    mount-efi)
+        [ -n "$EFI_DEV" ] || { /bin/echo "helper: external TomU100 EFI partition not found" >&2; exit 1; }
+        exec /usr/sbin/diskutil mount "$EFI_DEV"
+        ;;
+    unmount-efi)
+        [ -n "$EFI_DEV" ] || { /bin/echo "helper: external TomU100 EFI partition not found" >&2; exit 1; }
+        exec /usr/sbin/diskutil unmount "$EFI_DEV"
+        ;;
+    reboot)
+        exec /sbin/shutdown -r now
+        ;;
+    status)
+        if [ -n "$EFI_DEV" ]; then
+            /usr/sbin/diskutil info "$EFI_DEV" 2>/dev/null | /usr/bin/grep -E 'Device Node|Partition Type|Volume Name|Mounted|Mount Point' || true
+        else
+            /bin/echo "helper: external TomU100 EFI partition not found"
+        fi
+        /bin/echo "helper: ok (uid=$(id -u))"
+        ;;
+    *)
+        echo "usage: mtk7922-helper {mount-efi|unmount-efi|reboot|status}" >&2
+        exit 64
+        ;;
+esac
