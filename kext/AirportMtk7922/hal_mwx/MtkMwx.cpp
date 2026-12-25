@@ -2697,8 +2697,13 @@ attach(IOPCIDevice *device)
     fInNewState = false;
     fPendingNsValid = false;
     fInKeyUpdate = false;
-    fHwCrypto = false;      /* software CCMP path (key offload disabled) */
-    fHwCryptoOrig = false;
+    /* 2026-12-25: hardware CCMP offload is now the default (WTBL nested-TLV
+     * layout fixed + default DCR0 0x34200; verified hwdec>0, wep/nokey=0,
+     * 41.5 MB/s vs sw 38.4 MB/s).  MTHW0 falls back to software CCMP. */
+    fHwCrypto = true;
+    fHwCryptoOrig = true;
+    fHwDbg = false;
+    hwProp("MtkHwCrypto", "default state=on");
     fHwCryptoReq = -1;
     fHwCryptoRevertTick = 0;
     fKeyPairValid = false;
@@ -3471,6 +3476,24 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
     if (off + 10 > plen)
         return;
     flen = plen - off;
+    if (fHwDbg && fHwCrypto) {
+        /* MTHW diagnostics: snapshot any frame descriptor (works even when
+         * hardware RX header translation delivers non-802.11 payloads). */
+        fRxAnyDbgN++;
+        fRxAnyDbgOff = off;
+        fRxAnyDbgLen = flen;
+        for (i = 0; i < 6; i++)
+            fRxAnyDbgRxd[i] = rxd[i];
+        fRxAnyDbgRawN = flen < sizeof(fRxAnyDbgFr) ? flen :
+                        (uint32_t)sizeof(fRxAnyDbgFr);
+        memcpy(fRxAnyDbgFr, buf + off, flen < 48 ? flen : 48);
+        if (rxd2 & (1U << 13)) {
+            /* MT_RXD2_NORMAL_HDR_TRANS: payload is no longer an 802.11
+             * frame (MT7922 delivered translated header); drop after the
+             * diagnostic snapshot instead of injecting garbage. */
+            return;
+        }
+    }
     if ((rxd[4] & 0x3) != 0 && flen >= sizeof(struct ieee80211_frame)) {
         /* Hardware A-MSDU payload format (rxd4 PAYLOAD_FORMAT != 0): two
          * extra bytes sit between the 802.11 header and the CCMP header /
@@ -3494,6 +3517,22 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
         uint8_t chan = (uint8_t)((rxd3 >> 8) & 0xff);
         bool hwdec = ((rxd1 & MT_RXD1_NORMAL_SEC_MODE_MASK) != 0) &&
                      !(rxd1 & (MT_RXD1_NORMAL_CM | MT_RXD1_NORMAL_CLM));
+        if ((fHwDbg || fRxProtDbgAll) && type == IEEE80211_FC0_TYPE_DATA &&
+            (fr[1] & IEEE80211_FC1_PROTECTED)) {
+            /* MTHW diagnostics: snapshot last protected DATA frame while the
+             * hardware-crypto experiment is active (no cost in SW path). */
+            fRxProtDbgN++;
+            fRxProtDbgOff = off;
+            fRxProtDbgLen = flen;
+            for (i = 0; i < 6; i++)
+                fRxProtDbgRxd[i] = rxd[i];
+            fRxProtDbgRawN = plen < sizeof(fRxProtDbgRaw) ? plen :
+                             (uint32_t)sizeof(fRxProtDbgRaw);
+            memcpy(fRxProtDbgRaw, buf, fRxProtDbgRawN);
+            fRxProtDbgFrN = flen < sizeof(fRxProtDbgFr) ? flen :
+                            (uint32_t)sizeof(fRxProtDbgFr);
+            memcpy(fRxProtDbgFr, fr, fRxProtDbgFrN);
+        }
         int32_t rssi_dbm = 0;
 
         if (rxd1 & (1U << 13)) {    /* P-RXV: rate (v0) + RCPI per chain (v1) */
@@ -3814,6 +3853,12 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
                 }
                 if (qtid == 0 && flen >= 24) {
                     uint16_t sn = (uint16_t)(fr[22] | ((uint16_t)fr[23] << 8)) >> 4;
+                    if (fHwDbg) {
+                        fSnTr[fSnTrIdx & 15] = sn;
+                        fSnTrFl[fSnTrIdx & 15] = (uint8_t)((hwdec ? 1 : 0) |
+                            (((rxd2 & (1U << 30)) == 0) ? 2 : 0));
+                        fSnTrIdx++;
+                    }
                     if (fSnLastValid) {
                         int16_t d = (int16_t)((sn - fSnLast) & 0xfff);
                         if (d > 0x800) d -= 0x1000;
@@ -5232,6 +5277,7 @@ hwMacInit()
      * ieee80211_amsdu_decap handle A-MSDU in A-MPDU cleanly. */
     regRmw(MT_MDP_DCR0, 0, MT_MDP_DCR0_DAMSDU_EN);
     regRmw(MT_MDP_DCR0, 0, MT_MDP_DCR0_RX_HDR_TRANS_EN);
+    hwProp("MtkHwCrypto", fHwCrypto ? "default state=on" : "default state=off");
     for (i = 0; i < MWX_WTBL_SIZE; i++) {
         rv = wtblUpdate((uint32_t)i);
         if (rv != 0) {
@@ -6010,7 +6056,10 @@ mwxTxFrame(struct ieee80211com *ic, mbuf_t m, struct ieee80211_node *ni)
     v0 = ((uint32_t)(flen + MT_TXD_SIZE) & MT_TXD0_TX_BYTES_MASK) |
          ((fExpPktFmt >= 0) ? ((uint32_t)fExpPktFmt << 23) : MT_TX_TYPE_CT) |
          MT_TXD0_Q_IDX(q_idx);
-    v1 = MT_TXD1_LONG_FORMAT | (fTxWcid & MT_TXD1_WLAN_IDX_MASK) |
+    /* Hardware CCMP TX: group-addressed frames must use the BSS WTBL entry
+     * (wcid 19) which holds the group key; unicast uses the station wcid. */
+    uint8_t tx_wcid = multicast ? (uint8_t)MWX_WTBL_RESERVED : fTxWcid;
+    v1 = MT_TXD1_LONG_FORMAT | (tx_wcid & MT_TXD1_WLAN_IDX_MASK) |
          MT_HDR_FORMAT_802_11 | MT_TXD1_HDR_INFO(hdrlen / 2) |
          MT_TXD1_TID(tx_tid);
     v2 = MT_TXD2_FRAME_TYPE(type) | MT_TXD2_SUB_TYPE(subtype);
@@ -6254,8 +6303,9 @@ startTx(struct _ifnet *ifp)
                                dp[36] == 0x27 && dp[37] == 0x0f &&
                                dp[42] == 'M' && dp[43] == 'T' &&
                                dp[44] == 'H' && dp[45] == 'W') {
-                        /* MTHW<0|1|?> runtime hardware-CCMP A/B toggle
-                         * (default software CCMP).  '1' re-associates and
+                        /* MTHW<0|1|2|?> runtime hardware-CCMP A/B toggle
+                         * (default software CCMP).  '1' re-associates with
+                         * DCR0 offload bits set, '2' with default DCR0, and
                          * auto-reverts after 60s; '0' restores SWCCMP. */
                         uint8_t c = dp[46];
                         if (c == '?')
@@ -6264,6 +6314,23 @@ startTx(struct _ifnet *ifp)
                             fHwCryptoReq = 0;
                         else if (c == '1')
                             fHwCryptoReq = 1;
+                        else if (c == '2')
+                            fHwCryptoReq = 3;
+                        else if (c == '3')
+                            fHwCryptoReq = 4;
+                    } else if (mlen >= 47 && dp[12] == 0x08 && dp[13] == 0x00 &&
+                               dp[23] == 17 &&
+                               dp[36] == 0x27 && dp[37] == 0x0f &&
+                               dp[42] == 'M' && dp[43] == 'T' &&
+                               dp[44] == 'X' && dp[45] == 'D') {
+                        /* MTXD<0|1>: capture last protected DATA frame
+                         * descriptor in SW CCMP mode (baseline compare). */
+                        fRxProtDbgAll = (dp[46] == '1');
+                        fRxProtDbgN = 0;
+                        fRxProtDbgOff = fRxProtDbgLen = 0;
+                        fRxProtDbgRawN = fRxProtDbgFrN = 0;
+                        hwProp("MtkRxProtDbgAll",
+                               fRxProtDbgAll ? "on" : "off");
                     } else if (mlen >= 47 && dp[12] == 0x08 && dp[13] == 0x00 &&
                                dp[23] == 17 &&
                                dp[36] == 0x27 && dp[37] == 0x0f &&
@@ -6996,10 +7063,14 @@ mcuStaUpdate(struct ieee80211com *ic, struct ieee80211_node *ni, bool add, bool 
     bool ht = add && ieee80211_node_supports_ht(ni);
     bool vht = add && ieee80211_node_supports_vht(ni);
     struct mtk_wtbl_ht *wht = NULL;
+    size_t wstart = off;
+    /* Outer STA_REC_WTBL = wtbl_req_hdr + nested WTBL TLVs.  Append the
+     * header-sized TLV first and grow its len as nested TLVs are appended
+     * (Linux mt76_connac_mcu_add_nested_tlv).  The old pre-sized allocation
+     * left a zero gap and put the nested TLVs outside the WTBL TLV, so the
+     * firmware never programmed peer_addr/WTBL_RX/hdr_trans/HT/VHT. */
     wtbl = (struct mtk_sta_rec_wtbl *)mtk_append_tlv(buf, &off, sizeof(buf),
-                STA_REC_WTBL, sizeof(*wtbl) + (add ? 48 : 0) +
-                (ht ? 12 : 0) + (vht ? 12 : 0),
-                &tlvnum);
+                STA_REC_WTBL, sizeof(*wtbl), &tlvnum);
     if (wtbl == NULL)
         return ENOSPC;
     wtbl->wlan_idx_lo = wcid & 0xff;
@@ -7027,7 +7098,7 @@ mcuStaUpdate(struct ieee80211com *ic, struct ieee80211_node *ni, bool add, bool 
                     WTBL_HDR_TRANS, sizeof(*htr), &wnum);
         if (htr == NULL)
             return ENOSPC;
-        htr->no_rx_trans = 1;
+        htr->no_rx_trans = fWtblHdrTrans ? 0 : 1;
         htr->to_ds = 1;
 
         smps = (struct mtk_wtbl_smps *)mtk_append_tlv(buf, &off, sizeof(buf),
@@ -7064,6 +7135,7 @@ mcuStaUpdate(struct ieee80211com *ic, struct ieee80211_node *ni, bool add, bool 
             }
         }
     }
+    wtbl->h.len = htole16((uint16_t)(off - wstart));
     }
     wtbl->tlv_num = htole16(wnum);
 
@@ -7100,6 +7172,82 @@ mcuStaUpdate(struct ieee80211com *ic, struct ieee80211_node *ni, bool add, bool 
     return rv != 0 ? rv : (st == 0 ? 0 : EIO);
 }
 
+/*
+ * Linux mt7921_mcu_sta_update(dev, NULL, vif, true, STATE_ASSOC) via
+ * mt7921_bss_info_changed(BSS_CHANGED_ASSOC): create the BSS WTBL entry
+ * (wcid = MWX_WTBL_RESERVED = 19, muar_idx 0x0e, peer_addr = BSSID) so the
+ * firmware can decrypt group-addressed frames with the group key installed
+ * on that wcid and apply BSS header translation.  Without this entry the
+ * group-key STA_REC_KEY update is accepted but never takes effect.
+ */
+int MtkMwx::
+mcuStaBssUpdate(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    uint8_t buf[192];
+    size_t off = sizeof(struct mtk_sta_req_hdr);
+    uint16_t tnum = 0, wnum = 0;
+    struct mtk_sta_req_hdr *hdr;
+    struct mtk_sta_rec_wtbl *wtbl;
+    struct mtk_wtbl_generic *gen;
+    struct mtk_wtbl_rx *wrx;
+    struct mtk_wtbl_hdr_trans *htr;
+    uint32_t st = 0;
+    int rv;
+    char dg[160];
+
+    if (ic == NULL || ni == NULL)
+        return EINVAL;
+    memset(buf, 0, sizeof(buf));
+    {
+    size_t wstart = off;
+    wtbl = (struct mtk_sta_rec_wtbl *)mtk_append_tlv(buf, &off, sizeof(buf),
+        STA_REC_WTBL, sizeof(*wtbl), &tnum);
+    if (wtbl == NULL)
+        return ENOSPC;
+    wtbl->wlan_idx_lo = MWX_WTBL_RESERVED & 0xff;
+    wtbl->wlan_idx_hi = (MWX_WTBL_RESERVED >> 8) & 0xff;
+    wtbl->operation = WTBL_RESET_AND_SET;
+    gen = (struct mtk_wtbl_generic *)mtk_append_tlv(buf, &off, sizeof(buf),
+        WTBL_GENERIC, sizeof(*gen), &wnum);
+    if (gen == NULL)
+        return ENOSPC;
+    memcpy(gen->peer_addr, ni->ni_bssid, 6);
+    gen->muar_idx = 0x0e;
+    wrx = (struct mtk_wtbl_rx *)mtk_append_tlv(buf, &off, sizeof(buf),
+        WTBL_RX, sizeof(*wrx), &wnum);
+    if (wrx == NULL)
+        return ENOSPC;
+    wrx->rca1 = 1;
+    wrx->rca2 = 1;
+    wrx->rv = 1;
+    htr = (struct mtk_wtbl_hdr_trans *)mtk_append_tlv(buf, &off, sizeof(buf),
+        WTBL_HDR_TRANS, sizeof(*htr), &wnum);
+    if (htr == NULL)
+        return ENOSPC;
+    htr->to_ds = 1;
+    htr->no_rx_trans = fWtblHdrTrans ? 0 : 1;
+    wtbl->tlv_num = htole16(wnum);
+    wtbl->h.len = htole16((uint16_t)(off - wstart));
+    }
+    hdr = (struct mtk_sta_req_hdr *)buf;
+    hdr->bss_idx = 0;
+    hdr->wlan_idx_lo = MWX_WTBL_RESERVED & 0xff;
+    hdr->wlan_idx_hi = (MWX_WTBL_RESERVED >> 8) & 0xff;
+    hdr->tlv_num = htole16(tnum);
+    hdr->is_tlv_append = 1;
+    hdr->muar_idx = 0;
+    rv = mcuSendWaitStatus(MCU_UNI_CMD_STA_REC_UPDATE, buf, off, &st);
+    snprintf(dg, sizeof(dg), "%s wcid=%u status=0x%x rv=%d len=%u bss=%02x:%02x:%02x:%02x:%02x:%02x",
+             (rv == 0 && st == 0) ? "ok" : "unavailable",
+             (unsigned)MWX_WTBL_RESERVED, (unsigned)st, rv, (unsigned)off,
+             ni->ni_bssid[0], ni->ni_bssid[1], ni->ni_bssid[2],
+             ni->ni_bssid[3], ni->ni_bssid[4], ni->ni_bssid[5]);
+    hwProp("MtkBssWtbl", dg);
+    XYLog("%s: BSS WTBL wcid=%u rv=%d status=0x%x\n", __FUNCTION__,
+          (unsigned)MWX_WTBL_RESERVED, rv, (unsigned)st);
+    return rv != 0 ? rv : (st == 0 ? 0 : EIO);
+}
+
 /* P4 WPA2: STA_REC_KEY TLV (OpenBSD mt7921_mcu_add_key_tlv /
  * mwx_mcu_sta_key_update / mwx_mcu_sta_key_delete, CCMP hardware offload). */
 int MtkMwx::
@@ -7124,7 +7272,10 @@ mcuStaKeyUpdate(struct ieee80211com *ic, struct ieee80211_key *k, bool add)
         return EINVAL;
     group = (k->k_flags & IEEE80211_KEY_GROUP) != 0;
     wcid = group ? (uint8_t)MWX_WTBL_RESERVED : fTxWcid;
-    muar_idx = group ? 0x0e : 0x00;
+    /* Linux mt7921_set_key passes wcid to mt76_connac_mcu_alloc_sta_req(),
+     * which sets hdr.muar_idx = mvif->omac_idx (0 for the first vif) for
+     * pair and group keys alike; 0x0e belongs to WTBL_GENERIC only. */
+    muar_idx = 0x00;
     memset(buf, 0, sizeof(buf));
     off = sizeof(struct mtk_sta_req_hdr);
 
@@ -7169,6 +7320,7 @@ mcuStaKeyUpdate(struct ieee80211com *ic, struct ieee80211_key *k, bool add)
                  (unsigned)k->k_id, group ? 1u : 0u, (unsigned)wcid,
                  (unsigned)st, rv, (unsigned)fMcuLastSeq, hex);
         hwProp("MtkKey", dg);
+        hwProp(group ? "MtkKeyGroup" : "MtkKeyPair", dg);
         if (rv == 0 && st != 0)
             rv = EIO;
     } else {
@@ -7179,6 +7331,7 @@ mcuStaKeyUpdate(struct ieee80211com *ic, struct ieee80211_key *k, bool add)
                  seq >= 0 ? "ok" : "unavailable", (unsigned)k->k_id,
                  group ? 1u : 0u, (unsigned)wcid, seq);
         hwProp("MtkKey", dg);
+        hwProp(group ? "MtkKeyGroup" : "MtkKeyPair", dg);
     }
     XYLog("%s: key %s kid=%u grp=%d rv=%d status=0x%x\n", __FUNCTION__,
           add ? "add" : "del", (unsigned)k->k_id, group ? 1 : 0, rv, (unsigned)st);
@@ -7217,6 +7370,8 @@ handleSetKey(struct ieee80211com *ic, struct ieee80211_node *ni,
                  (k->k_flags & IEEE80211_KEY_GROUP) ? 1u : 0u,
                  (unsigned)k->k_cipher, (unsigned)k->k_len, rv);
         hwProp("MtkKey", dg);
+        hwProp((k->k_flags & IEEE80211_KEY_GROUP) ? "MtkKeyGroup" : "MtkKeyPair",
+               dg);
         return rv;
     }
     if (fInKeyUpdate)
@@ -7262,6 +7417,7 @@ handleDeleteKey(struct ieee80211com *ic, struct ieee80211_node *ni,
             snprintf(dg, sizeof(dg), "ok op=sw-del kid=%u grp=%u",
                      (unsigned)kid, group ? 1u : 0u);
             hwProp("MtkKey", dg);
+            hwProp(group ? "MtkKeyGroup" : "MtkKeyPair", dg);
             if (group)
                 fKeyGroupValid = false;
             else
@@ -7995,6 +8151,9 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
                  * params) once associated; deferring this would race with the
                  * AP's ADDBA Request, so do it before net80211 proceeds. */
                 (void)mcuStaUpdate(ic, ic->ic_bss, true, false);
+                /* Linux BSS_CHANGED_ASSOC: create BSS WTBL entry (wcid 19)
+                 * so group keys on wcid 19 can decrypt multicast/broadcast. */
+                (void)mcuStaBssUpdate(ic, ic->ic_bss);
                 macApplyRtsThresh("run");
                 mtk_update_reported_txmcs(ic, ic->ic_bss);
             }
@@ -8646,6 +8805,63 @@ reportRxTxProps()
                  (unsigned)gMtkDecFailNoKey, (unsigned)gMtkDecFailShort,
                  (unsigned)gMtkDecFailPnLen, (unsigned)gMtkDecFailExtIv);
         hwProp("MtkRxAsm", dg3);
+        {
+            char hx2[120], hy2[150], dg4b[480];
+            uint32_t k, kn = fRxProtDbgRawN < sizeof(fRxProtDbgRaw) ?
+                             fRxProtDbgRawN : (uint32_t)sizeof(fRxProtDbgRaw);
+            uint32_t fm = fRxProtDbgFrN < sizeof(fRxProtDbgFr) ?
+                          fRxProtDbgFrN : (uint32_t)sizeof(fRxProtDbgFr);
+            if (kn > 48) kn = 48;
+            for (k = 0; k < kn; k++)
+                snprintf(hx2 + k * 2, 3, "%02x", fRxProtDbgRaw[k]);
+            hx2[kn * 2] = '\0';
+            if (fm > 48) fm = 48;
+            for (k = 0; k < fm; k++)
+                snprintf(hy2 + k * 2, 3, "%02x", fRxProtDbgFr[k]);
+            hy2[fm * 2] = '\0';
+            snprintf(dg4b, sizeof(dg4b),
+                     "n=%u off=%u len=%u rxd0=%08x rxd1=%08x rxd2=%08x rxd3=%08x rxd4=%08x rxd5=%08x raw=%s fr=%s",
+                     (unsigned)fRxProtDbgN, (unsigned)fRxProtDbgOff,
+                     (unsigned)fRxProtDbgLen,
+                     (unsigned)fRxProtDbgRxd[0], (unsigned)fRxProtDbgRxd[1],
+                     (unsigned)fRxProtDbgRxd[2], (unsigned)fRxProtDbgRxd[3],
+                     (unsigned)fRxProtDbgRxd[4], (unsigned)fRxProtDbgRxd[5],
+                     hx2, hy2);
+            hwProp("MtkRxProtDbg", dg4b);
+        }
+        {
+            char hy3[110], dg4c[360];
+            uint32_t k, fn = fRxAnyDbgRawN < sizeof(fRxAnyDbgFr) ?
+                             fRxAnyDbgRawN : (uint32_t)sizeof(fRxAnyDbgFr);
+            if (fn > 48) fn = 48;
+            for (k = 0; k < fn; k++)
+                snprintf(hy3 + k * 2, 3, "%02x", fRxAnyDbgFr[k]);
+            hy3[fn * 2] = '\0';
+            snprintf(dg4c, sizeof(dg4c),
+                     "n=%u off=%u len=%u rxd0=%08x rxd1=%08x rxd2=%08x rxd3=%08x rxd4=%08x rxd5=%08x fr=%s",
+                     (unsigned)fRxAnyDbgN, (unsigned)fRxAnyDbgOff,
+                     (unsigned)fRxAnyDbgLen,
+                     (unsigned)fRxAnyDbgRxd[0], (unsigned)fRxAnyDbgRxd[1],
+                     (unsigned)fRxAnyDbgRxd[2], (unsigned)fRxAnyDbgRxd[3],
+                     (unsigned)fRxAnyDbgRxd[4], (unsigned)fRxAnyDbgRxd[5],
+                     hy3);
+            hwProp("MtkRxAnyDbg", dg4c);
+        }
+        if (fHwDbg || fSnTrIdx != 0) {
+            char dg4d[360];
+            uint32_t k, n = fSnTrIdx < 16 ? fSnTrIdx : 16;
+            size_t pos = 0;
+            pos += (size_t)snprintf(dg4d + pos, sizeof(dg4d) - pos,
+                                    "n=%u tr=", (unsigned)fSnTrIdx);
+            for (k = 0; k < n && pos + 12 < sizeof(dg4d); k++) {
+                uint32_t idx = (fSnTrIdx - n + k) & 15;
+                pos += (size_t)snprintf(dg4d + pos, sizeof(dg4d) - pos,
+                                        "%u%c%u,", (unsigned)fSnTr[idx],
+                                        (fSnTrFl[idx] & 2) ? 'A' : 'S',
+                                        (unsigned)(fSnTrFl[idx] & 1));
+            }
+            hwProp("MtkSnTrace", dg4d);
+        }
         {
             char hx[140], dg4[260];
             uint32_t k, kn = fAmsduDbgLen < sizeof(fAmsduDbgRaw) ?
@@ -9370,9 +9586,10 @@ pollRx()
             uint32_t st = 0;
             int rv = EINVAL;
             memset(buf, 0, sizeof(buf));
+            {
+            size_t wstart = off;
             wtbl = (struct mtk_sta_rec_wtbl *)mtk_append_tlv(buf, &off,
-                sizeof(buf), STA_REC_WTBL, sizeof(*wtbl) +
-                sizeof(*gen) + sizeof(*wrx) + sizeof(*htr), &tnum);
+                sizeof(buf), STA_REC_WTBL, sizeof(*wtbl), &tnum);
             if (wtbl != NULL) {
                 wtbl->wlan_idx_lo = MWX_WTBL_RESERVED & 0xff;
                 wtbl->operation = WTBL_RESET_AND_SET;
@@ -9394,6 +9611,8 @@ pollRx()
                     htr->no_rx_trans = 1; htr->to_ds = 1;
                 }
                 wtbl->tlv_num = htole16(wnum);
+                wtbl->h.len = htole16((uint16_t)(off - wstart));
+            }
                 hdr = (struct mtk_sta_req_hdr *)buf;
                 hdr->bss_idx = 0;
                 hdr->wlan_idx_lo = MWX_WTBL_RESERVED & 0xff;
@@ -9949,6 +10168,8 @@ pollRx()
         mach_absolute_time() >= fHwCryptoRevertTick) {
         fHwCrypto = false;
         fHwCryptoRevertTick = 0;
+        fWtblHdrTrans = false;
+        fHwDbg = false;
         regRmw(MT_MDP_DCR0, 0, MT_MDP_DCR0_DAMSDU_EN |
                MT_MDP_DCR0_RX_HDR_TRANS_EN);
         fKeyPairValid = false;
@@ -9968,10 +10189,21 @@ pollRx()
         int rq = fHwCryptoReq;
         char hc[160];
         fHwCryptoReq = -1;
+        if (rq != 2) {
+            fHwDbg = (rq != 0);
+            if (fHwDbg) {
+                fRxProtDbgN = 0;
+                fRxProtDbgOff = fRxProtDbgLen = 0;
+                fRxProtDbgRawN = fRxProtDbgFrN = 0;
+                fRxAnyDbgN = 0;
+                fRxAnyDbgOff = fRxAnyDbgLen = 0;
+                fSnTrIdx = 0;
+            }
+        }
         if (rq == 2) {
-            snprintf(hc, sizeof(hc), "state=%s dcr0=%08x revert_ms=%llu",
+            snprintf(hc, sizeof(hc), "state=%s dcr0=%08x htr=%d revert_ms=%llu",
                      fHwCrypto ? "on" : "off",
-                     (unsigned)regRead(MT_MDP_DCR0),
+                     (unsigned)regRead(MT_MDP_DCR0), fWtblHdrTrans ? 1 : 0,
                      fHwCryptoRevertTick != 0 ?
                      (unsigned long long)((fHwCryptoRevertTick >
                          mach_absolute_time() ? fHwCryptoRevertTick - mach_absolute_time() : 0) / 1000000ULL) : 0ULL);
@@ -9982,16 +10214,29 @@ pollRx()
                     fHwCryptoOrig = fHwCrypto;
                     fHwCrypto = true;
                     fHwCryptoRevertTick = mach_absolute_time() + 60000000000ULL;
-                    /* Experiment: Linux mac_init enables MDP DAMSDU + RX
-                     * header translation offloads; our default disables
-                     * them for software CCMP.  Re-enable for HW CCMP A/B. */
-                    regRmw(MT_MDP_DCR0, MT_MDP_DCR0_DAMSDU_EN |
-                           MT_MDP_DCR0_RX_HDR_TRANS_EN,
-                           MT_MDP_DCR0_DAMSDU_EN |
-                           MT_MDP_DCR0_RX_HDR_TRANS_EN);
+                    fRxProtDbgN = 0;
+                    fRxProtDbgOff = fRxProtDbgLen = 0;
+                    fRxProtDbgRawN = fRxProtDbgFrN = 0;
+                    fRxAnyDbgN = 0;
+                    fRxAnyDbgOff = fRxAnyDbgLen = 0;
+                    fWtblHdrTrans = (rq == 4);
+                    if (rq == 1 || rq == 4) {
+                        /* MTHW1/MTHW3: Linux mac_init enables MDP DAMSDU + RX
+                         * header translation offloads; our default disables
+                         * them for software CCMP. */
+                        regRmw(MT_MDP_DCR0, MT_MDP_DCR0_DAMSDU_EN |
+                               MT_MDP_DCR0_RX_HDR_TRANS_EN,
+                               MT_MDP_DCR0_DAMSDU_EN |
+                               MT_MDP_DCR0_RX_HDR_TRANS_EN);
+                    } else {
+                        /* MTHW2: keep default DCR0 (no hw offload bits). */
+                        regRmw(MT_MDP_DCR0, 0, MT_MDP_DCR0_DAMSDU_EN |
+                               MT_MDP_DCR0_RX_HDR_TRANS_EN);
+                    }
                 } else {
                     fHwCrypto = false;
                     fHwCryptoRevertTick = 0;
+                    fWtblHdrTrans = false;
                     regRmw(MT_MDP_DCR0, 0, MT_MDP_DCR0_DAMSDU_EN |
                            MT_MDP_DCR0_RX_HDR_TRANS_EN);
                 }
@@ -10007,8 +10252,9 @@ pollRx()
                                         IEEE80211_FC0_SUBTYPE_DEAUTH);
                 }
             }
-            snprintf(hc, sizeof(hc), "set req=%d state=%s dcr0=%08x", rq,
-                     fHwCrypto ? "on" : "off", (unsigned)regRead(MT_MDP_DCR0));
+            snprintf(hc, sizeof(hc), "set req=%d state=%s dcr0=%08x htr=%d",
+                     rq, fHwCrypto ? "on" : "off",
+                     (unsigned)regRead(MT_MDP_DCR0), fWtblHdrTrans ? 1 : 0);
         }
         hwProp("MtkHwCrypto", hc);
         XYLog("%s: %s\n", __FUNCTION__, hc);

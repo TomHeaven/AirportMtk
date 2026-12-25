@@ -39,16 +39,18 @@
 
 ## 3. 固件版本/RSSI/噪声报告修正 + 硬件 CCMP/空闲省电 [进行中]
 
-现状：`system_profiler` 显示 `fw: ____000000`；RSSI -42 / noise 95 dBm（Intel noise 58；RSSI 因不同 BSSID 不可直接比）；硬件 CCMP offload 曾因 MIC 校验失败停用（`fHwCrypto=false`，软件 CCMP fast path ~15–20µs/帧）；S_AUTH/S_RUN 期间关闭 PS/deep-sleep 以保持吞吐/延迟。MTPM 实验表明 PS/deep-sleep 与 3.4ms TX 等待无关。
+现状：`system_profiler` 显示 `fw: ____000000`（已修复）；RSSI/noise 已复核；**2026-12-25 硬件 CCMP offload 已打通并默认启用**（`fHwCrypto=true`，`MTHW0` 可回退软件 CCMP fast path）；S_AUTH/S_RUN 期间关闭 PS/deep-sleep 以保持吞吐/延迟。MTPM 实验表明 PS/deep-sleep 与 3.4ms TX 等待无关。
 
 - [x] 固件版本显示修复：`mwxLoadFirmware()` 解析 `mtk_fw_trailer`，`fw_ver` 为占位符（`____000000`）时回退 `build_date`；新增 `MtkFwVerRaw`/`MtkFwBuild` 属性；`getFirmwareName()` 返回实际 RAM code 文件名；2026-12-24 22:02 重启验证通过：`system_profiler` en3 显示 `AirportMtk7922: 2.3.0 fw: 20261202143312`（不再 p1-stub）。
 - [x] RSSI/噪声诊断属性：`MtkRssi` 输出 `rssi=<dBm> noise=<dBm> unit=dBm`；确认 `getBSSNoise()=-95` 与 `getNOISE()=+95` 符合 itlwm 符号约定（`noise 95` ≈ 噪声底 -95 dBm，Intel 的 58 为其自身计算值/环境）。**同 BSSID 复核（2026-12-25 00:20，`MTBP` pin en3 到 en2 所在的 ch44 `e8:9f:80:e8:73:53`）**：同一时刻 en3 `MtkRssi=-50`、en2 `Signal=-51 dBm`，差距 1 dB，说明 en3 RSSI 读数准确；随后数秒 RSSI 在 -50~-42 间波动（beacon/RSSI 更新），`noise=95` 与 Intel 的 58 属不同算法/标尺。
-- [x] 硬件 CCMP offload 排查（2026-12-25 00:25 结论：暂不可用，保留软件 CCMP）：
-  - 静态对照：`STA_REC_KEY` TLV（tag 0x11/KEY_V2，cipher_id=MCU_CIPHER_AES_CCMP(5)、key_len=16、group wcid=19/muar=0x0e、pair wcid=1/muar=0）与 OpenBSD mwx / Linux v5.15 `mt7921_mcu_sta_key_tlv` 一致；`WTBL_RX`/`WTBL_HDR_TRANS`（no_rx_trans=1,to_ds=1）、TX `MT_TXD3_PROTECT_FRAME`、RX `HWDEC` 处理已核对。
-  - 真机 A/B（安全运行时标记 `MTHW<0|1|?>`，60s 自动回退+REAUTH）：`MTHW1` 重关联后 `MtkKey=ok op=add kid=1 grp=1 wcid=19 status=0x0`、`port=1`，但 `MtkWpa hwdec=0`、`MtkStaStats wepfail` 持续增长、`MtkRxAsm cr[nokey]` 增长、curl 无法下载；再置 `MT_MDP_DCR0` DAMSDU_EN(bit15)+RX_HDR_TRANS_EN(bit19)（dcr0=0xbc200）结果相同，证明不是这两个 offload 位缺失。
-  - 60s 自动回退后软件 CCMP/DCR0(0x34200)/PCR1/txdel/ping/curl 全部恢复。`MTHW` 保留为诊断标记（默认 off）；继续深挖需 vendor 文档/固件内部条件。结论：**保持软件 CCMP（dec ~20–30µs，性能足够）**。
+- [x] **硬件 CCMP offload 打通并设为默认（2026-12-25 13:45，bundle `2e61a0b2…` 真机验证）**：
+  - 根因：`mcuStaUpdate`/`mcuStaBssUpdate` 的 `STA_REC_WTBL` 外层 TLV 预分配嵌套空间（84B/52B 零洞），嵌套 WTBL_GENERIC/RX/HDR_TRANS/SMPS/HT/VHT 又被 append 到外层之外 → 固件从未收到 WTBL 地址/RX/hdr_trans 配置（`MtkStaUpd len=248`→修复后 176、`MtkBssWtbl len=100`→60）；修复为外层只分配 `sizeof(*wtbl)`、追加后 `wtbl->h.len=off-wstart`（对齐 Linux nested TLV 语义）。
+  - 打通：`STA_REC_KEY`（KEY_V2 tag 0x11、AES_CCMP=5、group wcid=19）安装后 `hwdec>0`、`wepfail=0`、明文交付（CCMP 头/MIC 硬件剥离）、`MtkTiming dec n=0`（软件解密旁路）。
+  - 陷阱：`DCR0` 置 DAMSDU_EN+RX_HDR_TRANS_EN（MTHW1）会导致 hwdec 下 A-MPDU 每 SN 重复两份/重传（`MtkSnTrace` 验证，1.67MB/s）；默认 `DCR0=0x34200`（两 offload 位清零）零重复。
+  - 默认启用：`fHwCrypto=true`（`MTHW0` 可回退 SW）；诊断隔离 `fHwDbg`；组播/广播 TX `wcid=19`（BSS WTBL 组密钥）。
+  - 实测（默认 hwccmp，boot 13:39）：`hwdec==prot_rx`、wep=0、DHCP/IP/ping 0% loss；`hwccmp_default_r1` bench en3 中位 **43.99MB/s（351.9Mbps）** vs en2 47.02 → **ratio 0.936**（软件 CCMP 中位 38.4/ratio 0.808）；CoreWLAN 扫描、MTBP `.53b` 切换/重认证回 `.54` 均通过。
 - [ ] 空闲省电策略（2026-12-25 初测：暂缓）：`MTPM2` dynamic PS 与 `MTPM1` deep-sleep 在 0.8s/2s/15s idle 后首包 ping 均 ~2–3ms、0 丢包、curl 25.7–28.1MB/s（无额外延迟）；但当前 pollRx 空闲 2ms 轮询可能阻止真正深度睡眠，且缺功耗测量手段；需设计空闲降 poll + 实测唤醒延迟/功耗后再启用，当前保持 PS awake。
-- [ ] 验收：`system_profiler`/ioreg 报告正确；硬件 CCMP 可选启用且无 MIC 错误；空闲省电不引入 >1ms 额外延迟或吞吐下降。
+- [ ] 验收：`system_profiler`/ioreg 报告正确；硬件 CCMP 默认启用且无 MIC 错误（2026-12-25 已通过，剩余空闲省电项）；空闲省电不引入 >1ms 额外延迟或吞吐下降。
 
 ## 4. AWDL/WPA3/漫游/2.4GHz+蓝牙共存 [待开始]
 

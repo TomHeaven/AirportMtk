@@ -35,7 +35,7 @@
    - 体积/打包：每套 patch+RAM 解压前约 1–2 MB，嵌入 `FwBinary.cpp` 会增加二进制与编译时间；可用 zlib 压缩嵌入（当前 `uncompressFirmware` 已支持）并在 `fw/fetch_firmware.sh` 校验多份 SHA256。
 3. **能力/带宽差异**
    - Linux `mt7921_init.c` 仅 `is_mt7922()` 时把 VHT Capabilities 增加 `SUPP_CHAN_WIDTH_160MHZ | SHORT_GI_160`；MT7921/MT7920/MT7902 为 Wi-Fi 6 2x2 80 MHz（不含 160MHz）。
-   - 因此需把 P6a 的 160MHz 使能（`ic_vhtcaps` 位、`IEEE80211_CHAN_VHT160` 通道 flags、`MtkChanCap vht160`）**按 `fHwType == MT7922` 门控**；其它芯片保持 80MHz 上限。其余 2SS MCS0–9、VHT80、BA/AMPDU、WMM、软件 CCMP 路径一致。
+   - 因此需把 P6a 的 160MHz 使能（`ic_vhtcaps` 位、`IEEE80211_CHAN_VHT160` 通道 flags、`MtkChanCap vht160`）**按 `fHwType == MT7922` 门控**；其它芯片保持 80MHz 上限。其余 2SS MCS0–9、VHT80、BA/AMPDU、WMM、默认硬件 CCMP（`MTHW0` 可回退软件 CCMP）路径一致。
 4. **MT7902 特殊点（唯一需要改 DMA 布局的组 A 芯片）**
    - Linux `mt7921_dma_init()`：MT7902 的 `mcu_wm_txq = MT7902_TXQ_MCU_WM (15)`（非 16/17）、`mcu_rxdone_ring_size = 512`、**没有 MCU_WA ring**，RX ring0 更大且 event/TX-done 共用；
    - 本驱动（OpenBSD `mwx` 风格）使用 6 个固定环（TX data/FWDL/MCU、RX FWDL/DATA/MCU，基址 `0xd4300/0xd4400/0xd4410/0xd4500/0xd4520/0xd4540`）；OpenBSD `mwx` 不支持 MT7902，故需按 Linux 调整环用途/大小/索引，工作量和风险高于 MT7921/7920。

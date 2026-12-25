@@ -190,6 +190,13 @@ private:
     uint32_t fAmsduLastRxd2[4], fAmsduLastRxd1[4];
     uint32_t fAmsduHistSeq[16], fAmsduHistFmt[16], fAmsduHistLen[16];
     uint32_t fAmsduHistIdx;
+    /* HW-crypto diagnostics: last protected DATA frame descriptor/head */
+    uint32_t fRxProtDbgN, fRxProtDbgOff, fRxProtDbgLen;
+    uint32_t fRxProtDbgRxd[6];
+    uint8_t fRxProtDbgRaw[48];
+    uint32_t fRxProtDbgRawN;
+    uint8_t fRxProtDbgFr[64];
+    uint32_t fRxProtDbgFrN;
 
     // P2 B7b: MCU command channel + firmware download (mwx_load_firmware port)
     bool txRingSend(MwxDmaQueue *q, const void *hdr, size_t hdrlen, const void *data, size_t len);
@@ -359,6 +366,7 @@ private:
     int mwxTxFrame(struct ieee80211com *ic, mbuf_t m, struct ieee80211_node *ni);
     int mcuSetChannel(struct ieee80211com *ic, struct ieee80211_node *ni);
     int mcuStaUpdate(struct ieee80211com *ic, struct ieee80211_node *ni, bool add, bool isnew);
+    int mcuStaBssUpdate(struct ieee80211com *ic, struct ieee80211_node *ni);
     int mcuStaKeyUpdate(struct ieee80211com *ic, struct ieee80211_key *k, bool add);
     int mwxAuthTest(struct ieee80211com *ic);
     int mwxDataTest(struct ieee80211com *ic);
@@ -404,7 +412,14 @@ private:
     bool fInKeyUpdate;
     bool fHwCrypto;
     bool fHwCryptoOrig;      /* orig state for MTHW A/B */
-    int fHwCryptoReq;        /* MTHW request: -1 none, 0 off, 1 on, 2 query */
+    int fHwCryptoReq;        /* MTHW request: -1 none, 0 off, 1 on, 2 query, 3 on-default-DCR0, 4 on-hdrtrans */
+    bool fWtblHdrTrans;      /* MTHW3: WTBL no_rx_trans=0 (hw RX hdr translation) */
+    bool fHwDbg;             /* MTHW debug: capture RX descriptors/SN trace (off in normal use) */
+    bool fRxProtDbgAll;      /* MTXD1: capture protected DATA descriptor in SW mode */
+    /* Any-frame RX descriptor diagnostics while fHwCrypto is on */
+    uint32_t fRxAnyDbgN, fRxAnyDbgOff, fRxAnyDbgLen, fRxAnyDbgRawN;
+    uint32_t fRxAnyDbgRxd[6];
+    uint8_t fRxAnyDbgFr[48];
     uint64_t fHwCryptoRevertTick; /* auto-revert deadline (0 = none) */
     bool fKeyPairValid, fKeyGroupValid;
     bool fTxForceFixed;     /* diag: force fixed rate for next TX frame */
@@ -512,6 +527,10 @@ private:
     uint32_t fSnOk, fSnDup, fSnGap, fSnBack, fSnGapMiss;
     uint16_t fSnLast;
     bool fSnLastValid;
+    /* MTHW SN trace: last 16 TID0 QoS SNs (flags: bit0 hwdec, bit1 ampdu) */
+    uint16_t fSnTr[16];
+    uint8_t fSnTrFl[16];
+    uint32_t fSnTrIdx;
     uint64_t fRxAllocDurMax, fRxAllocDurSum;
     uint64_t fRxInputmDurMax, fRxInputmDurSum;
     uint64_t fRxParseDurMax, fRxParseDurSum;

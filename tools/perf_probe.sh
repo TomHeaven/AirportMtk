@@ -36,7 +36,8 @@ prop() {
 
 echo "time: $(date '+%Y-%m-%d %H:%M:%S')  uptime: $(uptime | sed 's/^.*up //; s/,.*load/ load/')"
 for k in MtkStaState MtkChanCap MtkChanSet MtkScanAll MtkBss MtkBa MtkWpa MtkRing MtkTiming MtkTcpDiag MtkRxTid MtkTx MtkTxs MtkTxCtrl \
-         MtkFw MtkFwSel MtkDma MtkDmaRings MtkRxFill MtkRxFrames MtkRtsThresh MtkBgScan MtkRoam MtkRssi MtkHwTiming; do
+         MtkFw MtkFwSel MtkDma MtkDmaRings MtkRxFill MtkRxFrames MtkRtsThresh MtkBgScan MtkRoam MtkRssi MtkHwTiming \
+         MtkHwCrypto MtkKeyPair MtkKeyGroup MtkBssWtbl MtkStaUpd; do
     v=$(prop "$k")
     if [ -n "$v" ]; then echo "$k: $v"; fi
 done
