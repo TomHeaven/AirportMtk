@@ -34,5 +34,11 @@
 
 ## 推荐
 
-- 维持当前 **VHT80 2SS MCS9 + 6.6–9.9 MB/s 干净路径**为已验证交付基线。
+- 维持当前 **VHT80 2SS MCS9 + TX A-MPDU BA + 时序/PCR1 修复**为已验证交付基线（2026-12-24 更新：tx_delay 107→3–4、ping en3 2.6–2.8ms；单流基准 23–34 MB/s，随 AP/上游波动）。
 - 若后续有 160MHz AP，P6a 改动小、风险可控，可优先实施；WPA3-SAE / 6GHz / AWDL 建议作为独立项目阶段另行规划。
+
+## 2026-12-25 静态评估复核（HE/6GHz / AWDL / WPA3 / 802.11w）
+
+- **HE / 6GHz（Task 2）**：net80211 已有 HE 元素常量/解析（`ELEMID_EXT_HE_*`、`ieee80211_input.c` HE IE 处理）与 `ieee80211_he_negotiate()`（`IEEE80211_NODE_HE`，`ieee80211_proto.c:824`），`ieee80211_ra.c` 也有 HE 判断；但 HAL 在 `MtkMwx.cpp:2480` 显式 `ic->ic_hecaps = 0`，未发 HE Cap/Op TLV、未下发 HE WTBL/HE RLM/HE rate/TXWI，也无 6GHz 通道表/regdomain/HE 6GHz Operation；当前 AP 仅 802.11ac，`Supported PHY Modes` 仅到 ac。结论：HE/6GHz 未实现，需 HAL+桥接+HE AP 真机，暂缓。
+- **AWDL / AirDrop（Task 4）**：`AirportVirtualIOCTL.cpp` 有 AWDL ioctl 表，`AirportMtk7922V2.hpp` 有 `awdlBSSID/awdlSyncState/awdlElectionId/awdlPresenceMode/awdlMasterChannel/awdlSecondaryMasterChannel` 字段，`V2.cpp` 仅 `awdlSyncEnable = true`；`AirportAWDL.cpp` 仅实现 `getIE/setIE/setP2P_SCAN/setP2P_LISTEN/setP2P_GO_CONF` 桩；构建产物无 AWDL 类符号，`ifconfig -a` 无 `awdl0`/`llw0`（Intel en2 也无）。缺少 AWDL 虚拟接口注册、同步/选举/availability window 调度、action 帧注入与主链路共存时间分片；启用工作量大，暂缓。
+- **WPA3-SAE / 802.11w PMF / 802.1X（Task 4）**：net80211 无 SAE/dragonfly/AKM_SAE(0x8/0x9)；桥接 `associateSSID()` 将 WPA3-SAE/WPA3-FT-SAE 伪装为 WPA2-PSK 以兼容 WPA2/WPA3 混合 AP，纯 WPA3 不能连接；当前 AP 为 WPA2-PSK，无 WPA3/PMF 测试条件。802.11w 方面 net80211 构建产物含 `ieee80211_bip_set_key/delete_key/encap/decap` 符号，并有 `IEEE80211_RSNCAP_MFPC/MFPR` 检查与 `AKM_SHA256_PSK/8021X`；但 `AirportMtk7922::getCARD_CAPABILITIES`（`AirportMtk7922V2.cpp:1131`）的 MFP capable 位（`capabilities[6]` bit0）仍被注释关闭，故 PMF 未广告/未实测。802.1X 企业认证需 Apple80211 supplicant 联动，未验证。结论：维持 WPA2-PSK 软件 CCMP 基线，换 WPA3/PMF 路由器后再补 SAE 与 MFP 能力位。

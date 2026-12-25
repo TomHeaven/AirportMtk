@@ -22,6 +22,7 @@
 
 /* Begin PBXBuildFile section */
 		AA0000000000000000000001 /* MtkMwx.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000002 /* MtkMwx.cpp */; };
+		AA0000000000000000000010 /* WCL.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000011 /* WCL.cpp */; };
 		024A07B023FCBC3C009FBA6C /* itlwm.hpp in Headers */ = {isa = PBXBuildFile; fileRef = 024A07AF23FCBC3C009FBA6C /* itlwm.hpp */; };
 		024A07B223FCBC3C009FBA6C /* itlwm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 024A07B123FCBC3C009FBA6C /* itlwm.cpp */; };
 		024A082E23FCBC6C009FBA6C /* aes.c in Sources */ = {isa = PBXBuildFile; fileRef = 024A07C923FCBC6C009FBA6C /* aes.c */; };
@@ -1062,6 +1063,8 @@
 
 /* Begin PBXFileReference section */
 		AA0000000000000000000002 /* MtkMwx.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = hal_mwx/MtkMwx.cpp; sourceTree = "<group>"; };
+		AA0000000000000000000011 /* WCL.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "WCL/WCL.cpp"; sourceTree = "<group>"; };
+		AA0000000000000000000012 /* WCL.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = "WCL/WCL.hpp"; sourceTree = "<group>"; };
 		024A07AC23FCBC3C009FBA6C /* itlwm.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = itlwm.kext; sourceTree = BUILT_PRODUCTS_DIR; };
 		024A07AF23FCBC3C009FBA6C /* itlwm.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = itlwm.hpp; sourceTree = "<group>"; };
 		024A07B123FCBC3C009FBA6C /* itlwm.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = itlwm.cpp; sourceTree = "<group>"; };
@@ -1616,6 +1619,8 @@
 				F8A0287D2A4A80EA00C6DE90 /* MtkPCIEDeviceWrapper.cpp */,
 				F8A0287E2A4A80EA00C6DE90 /* MtkPCIEDeviceWrapper.hpp */,
 				AA0000000000000000000002 /* MtkMwx.cpp */,
+				AA0000000000000000000011 /* WCL.cpp */,
+				AA0000000000000000000012 /* WCL.hpp */,
 			);
 			path = AirportMtk7922;
 			sourceTree = "<group>";
@@ -3170,6 +3175,7 @@
 				F8D94CDC2B9ABFE20081A3C4 /* MtkHalService.cpp in Sources */,
 				F8D94CED2B9ABFE20081A3C4 /* MtkPCIEDeviceWrapper.cpp in Sources */,
 				AA0000000000000000000001 /* MtkMwx.cpp in Sources */,
+				AA0000000000000000000010 /* WCL.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

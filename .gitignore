@@ -4,6 +4,7 @@
 xcuserdata/
 kext/build/
 fw/cache/
+fw/tom_firmware/
 __pycache__/
 *.pyc
 
@@ -11,3 +12,6 @@ kext/include/FwBinary.cpp
 
 kext/DerivedData/
 kext/include/FwBinary.cpp
+
+bluetooth/SimpleMtkBtFw/build/
+bluetooth/SimpleMtkBtFw/MacKernelSDK

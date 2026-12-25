@@ -124,6 +124,7 @@
 #define MT_WFDMA0_TX_RING4_EXT_CTRL     0xd4610
 #define MT_WFDMA0_TX_RING5_EXT_CTRL     0xd4614
 #define MT_WFDMA0_TX_RING6_EXT_CTRL     0xd4618
+#define MT_WFDMA0_TX_RING15_EXT_CTRL    0xd463c
 #define MT_WFDMA0_TX_RING16_EXT_CTRL    0xd4640
 #define MT_WFDMA0_TX_RING17_EXT_CTRL    0xd4644
 #define MT_WFDMA0_RX_RING0_EXT_CTRL     0xd4680
@@ -212,6 +213,7 @@
 #define MCU_CE_CMD_CHIP_CONFIG          0x000400ca
 #define MCU_CE_CMD_SET_PS_PROFILE       0x00040005
 #define MCU_EXT_CMD_MAC_INIT_CTRL       0x000046ed
+#define MCU_EXT_CMD_PROTECT_CTRL        0x00003eed
 #define MCU_CE_CMD_SET_CHAN_DOMAIN      0x0004000f
 #define MCU_CE_CMD_SET_RATE_TX_POWER    0x0004005d
 #define UNI_CHIP_CONFIG_CHIP_CFG        2
@@ -227,38 +229,59 @@
 #define MT_BAND_BASE1                   0x820e0000
 #define MT_BAND_OFF                     (MT_BAND_BASE0 - MT_BAND_BASE1)
 #define MT_BAND_ADDR(_band, ofs)        (MT_BAND_BASE0 - (_band) * MT_BAND_OFF + (ofs))
-#define MT_TMAC_CTCR0(_band)            MT_BAND_ADDR(_band, 0x40f4)
+/* TMAC register layout on MT7922/MT7961 hardware: verified empirically on
+ * 2026-12-24 with MTRD/MTRB/MTRW — 0x40c8/0x40cc/0x4014/0x4010/0x400c/
+ * 0x4018/0x4114/0x40e4 hold live timing values and writes to 0x40cc/0x4014
+ * change TX delay; the mt7915-style offsets (0x4090/0x4094/0x40a4/0x40f4/
+ * 0x409c/0x4098/0x41e0) read back zero and have no effect. This matches the
+ * Linux mt7916_offs[] table (mt7916 shares the MT7922 TMAC layout). */
+#define MT_TMAC_CTCR0(_band)            MT_BAND_ADDR(_band, 0x4114)
 #define MT_TMAC_CTCR0_INS_DDLMT_REFTIME 0x0000003f
 #define MT_TMAC_CTCR0_INS_DDLMT_EN      (1U << 17)
 #define MT_TMAC_CTCR0_INS_DDLMT_VHT_SMPDU_EN (1U << 18)
-/* TMAC timing (Linux mt792x_mac_set_timeing / OpenBSD mt7921_mac_set_timing) */
-#define MT_TMAC_CDTR(_band)             MT_BAND_ADDR(_band, 0x4090)
-#define MT_TMAC_ODTR(_band)             MT_BAND_ADDR(_band, 0x4094)
-#define MT_TMAC_ICR0(_band)             MT_BAND_ADDR(_band, 0x40a4)
+#define MT_TMAC_CDTR(_band)             MT_BAND_ADDR(_band, 0x40c8)
+#define MT_TMAC_ODTR(_band)             MT_BAND_ADDR(_band, 0x40cc)
+#define MT_TMAC_ICR0(_band)             MT_BAND_ADDR(_band, 0x4014)
+#define MT_TMAC_ICR1(_band)             MT_BAND_ADDR(_band, 0x4018)
 #define MT_TMAC_TCR0(_band)             MT_BAND_ADDR(_band, 0x4000)
-#define MT_TMAC_TRCR0(_band)            MT_BAND_ADDR(_band, 0x409c)
-#define MT_TMAC_ATCR(_band)             MT_BAND_ADDR(_band, 0x4098)
+#define MT_TMAC_TRCR0(_band)            MT_BAND_ADDR(_band, 0x4010)
+#define MT_TMAC_ATCR(_band)             MT_BAND_ADDR(_band, 0x400c)
 #define MT_TMAC_ATCR_TXV_TOUT_MASK      0x000000ffU
-#define MT_TMAC_TFCR0(_band)            MT_BAND_ADDR(_band, 0x41e0)
+#define MT_TMAC_TFCR0(_band)            MT_BAND_ADDR(_band, 0x40e4)
 #define MT_TMAC_TCR0_TBTT_STOP_CTRL     (1U << 25)
-#define MT_AGG_PCR0(_band, _n)          MT_BAND_ADDR(_band, 0x206c + ((_n) << 2))
-#define MT_AGG_AWSCR0(_band, _n)        MT_BAND_ADDR(_band, 0x205c + ((_n) << 2))
-#define MT_AGG_MRCR(_band)              MT_BAND_ADDR(_band, 0x2098)
-#define MT_AGG_ATCR1(_band)             MT_BAND_ADDR(_band, 0x20f0)
-#define MT_AGG_ATCR3(_band)             MT_BAND_ADDR(_band, 0x20f4)
-#define MT_ARB_DRNGR0(_band, _n)        MT_BAND_ADDR(_band, 0x3194 + ((_n) << 2))
+/* AGG/ARB also use the mt7916 offset layout on MT7922/MT7961 (verified on
+ * hardware 2026-12-24: ARB_SCR at 0x3000 — setting TX/RX disable stalls TX;
+ * AGG_ACR0 at 0x2054 holds 0x004b0049 and accepts CFEND_RATE writes;
+ * AGG_MRCR at 0x2068 — clearing stalls TX; old mt7915/mt792x offsets
+ * 0x3080/0x2084/0x2098 had no effect). */
+#define MT_AGG_PCR0(_band, _n)          MT_BAND_ADDR(_band, 0x2040 + ((_n) << 2))
+#define MT_AGG_AWSCR0(_band, _n)        MT_BAND_ADDR(_band, 0x2030 + ((_n) << 2))
+#define MT_AGG_ACR4(_band)              MT_BAND_ADDR(_band, 0x205c)
+#define MT_AGG_MRCR(_band)              MT_BAND_ADDR(_band, 0x2068)
+#define MT_AGG_PCR1_RTS0_NUM_THRES      0xff800000U
+#define MT_AGG_PCR1_RTS0_LEN_THRES      0x000fffffU
+#define MT_AGG_PCR1_RTS_OFF_VAL         0x0100092bU /* Linux init: pkt=2, len=0x92b */
+#define MT_AGG_ATCR1(_band)             MT_BAND_ADDR(_band, 0x21a4)
+#define MT_AGG_ATCR3(_band)             MT_BAND_ADDR(_band, 0x21a8)
+#define MT_ARB_DRNGR0(_band, _n)        MT_BAND_ADDR(_band, 0x31e0 + ((_n) << 2))
+/* Vendor MT7961 (MT7921/MT7922) ARB_AC_MODE: 0x820e315c (BN0 ARB +0x15c).
+ * Vendor NIC_TX_PPDU_ENABLE writes 0x0, NIC_TX_PPDU_DISABLE writes 0xffff. */
+#define MT_ARB_AC_MODE(_band)           MT_BAND_ADDR(_band, 0x315c)
 #define MT_TIMEOUT_VAL_PLCP_MASK        0x0000ffff
 #define MT_TIMEOUT_VAL_CCA_MASK         0xffff0000
 #define MT_TIMEOUT_CCK_DEF_VAL          (231U | (48U << 16))
 #define MT_TIMEOUT_OFDM_DEF_VAL         (60U | (28U << 16))
 #define MT_IFS_EIFS_DEF                 360U
 #define MT_IFS_RIFS_DEF                 (2U << 10)
+#define MT_IFS_EIFS_CCK_SHIFT           0
+#define MT_IFS_EIFS_CCK_MASK            0x000001ffU
+#define MT_IFS_CCK_DEF_VAL              314U
 #define MT_IFS_SIFS_SHIFT               16
 #define MT_IFS_SLOT_SHIFT               24
-#define MT_ARB_SCR(_band)               MT_BAND_ADDR(_band, 0x3080)
+#define MT_ARB_SCR(_band)               MT_BAND_ADDR(_band, 0x3000)
 #define MT_ARB_SCR_TX_DISABLE           (1U << 8)
 #define MT_ARB_SCR_RX_DISABLE           (1U << 9)
-#define MT_AGG_ACR0(_band)              MT_BAND_ADDR(_band, 0x2084)
+#define MT_AGG_ACR0(_band)              MT_BAND_ADDR(_band, 0x2054)
 #define MT_AGG_ACR_CFEND_RATE_MASK      0x00003fff
 #define MT_CFEND_RATE_DEFAULT           0x49U   /* OFDM 24M */
 #define MT_DMA_DCR0(_band)              MT_BAND_ADDR(_band, 0x7000)
@@ -367,8 +390,7 @@
 #define DL_MODE_RESET_SEC_IV            0x08
 #define DL_CONFIG_ENCRY_MODE_SEL        0x40
 #define DL_MODE_NEED_RSP                0x80000000
-#define MTK_FW_ROM_PATCH_NAME           "WIFI_MT7922_patch_mcu_1_1_hdr.bin"
-#define MTK_FW_RAM_CODE_NAME            "WIFI_RAM_CODE_MT7922_1.bin"
+/* P9a-2 firmware blob names moved to MwxFwNames.h */
 #define MTK_MCU_RXD_SIZE                24
 
 /* Ring descriptor, layout matches OpenBSD struct mwx_desc */

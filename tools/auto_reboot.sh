@@ -49,6 +49,15 @@ REMAIN=$((BUDGET - 1))
 echo "$REMAIN" > "$BUDGET_FILE"
 date '+%F %T' > "$LOOP/REBOOTING"
 
+# 0) Wake the display before shutdown: on this hackintosh a reboot issued
+# while the display is asleep has been observed to hang with a black screen
+# (2026-12-25 00:45, required hard reset).  caffeinate -u declares user
+# activity so the panel is on before the shutdown transition starts.
+if [ -x /usr/bin/caffeinate ]; then
+    /usr/bin/caffeinate -u -t 2 >/dev/null 2>&1 || true
+    sleep 1
+fi
+
 # 1) 受限 root helper（sudoers 免密放行，LaunchAgent 上下文可靠）
 if sudo -n /usr/local/sbin/mtk7922-helper reboot >/dev/null 2>&1; then
     log "OK: reboot via mtk7922-helper (reboot budget ${BUDGET}->${REMAIN}, remaining ${REMAIN}/${BUDGET_INIT})"

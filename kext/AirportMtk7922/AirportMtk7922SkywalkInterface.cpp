@@ -277,6 +277,16 @@ init(IOService *provider)
         return false;
     this->fHalService = instance->fHalService;
     this->scanSource = instance->scanSource;
+#ifdef AIRPORT_WCL
+    IOEthernetAddress address;
+    if (instance->getHardwareAddress(&address) != kIOReturnSuccess)
+        return false;
+    memcpy(wclPermanentMAC, &address, sizeof(wclPermanentMAC));
+    if (!IO80211SkywalkInterface::init(provider, reinterpret_cast<ether_addr *>(&address)))
+        return false;
+    if (!initWCL())
+        return false;
+#endif
     return ret;
 }
 
@@ -295,8 +305,13 @@ getSSID(struct apple80211_ssid_data *sd)
     if (ic->ic_state == IEEE80211_S_RUN) {
         memset(sd, 0, sizeof(*sd));
         sd->version = APPLE80211_VERSION;
+#ifdef AIRPORT_WCL
+        sd->ssid_len = MIN(ic->ic_bss->ni_esslen, sizeof(sd->ssid_bytes));
+        memcpy(sd->ssid_bytes, ic->ic_bss->ni_essid, sd->ssid_len);
+#else
         memcpy(sd->ssid_bytes, ic->ic_des_essid, strlen((const char*)ic->ic_des_essid));
         sd->ssid_len = (uint32_t)strlen((const char*)ic->ic_des_essid);
+#endif
         return kIOReturnSuccess;
     }
     return 6;
@@ -322,6 +337,9 @@ setAUTH_TYPE(struct apple80211_authtype_data *ad)
 IOReturn AirportMtk7922SkywalkInterface::
 setCIPHER_KEY(struct apple80211_key *key)
 {
+#ifdef AIRPORT_WCL
+    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(8), key);
+#else
     XYLog("%s\n", __FUNCTION__);
     const char* keydump = hexdump(key->key, key->key_len);
     const char* rscdump = hexdump(key->key_rsc, key->key_rsc_len);
@@ -381,6 +399,7 @@ setCIPHER_KEY(struct apple80211_key *key)
     }
     //fInterface->postMessage(APPLE80211_M_CIPHER_KEY_CHANGED);
     return kIOReturnSuccess;
+#endif
 }
 
 IOReturn AirportMtk7922SkywalkInterface::
@@ -545,7 +564,11 @@ getRATE_SET(struct apple80211_rate_set_data *ad)
         ad->num_rates = ic->ic_bss->ni_rates.rs_nrates;
         size_t size = min(ic->ic_bss->ni_rates.rs_nrates, ARRAY_SIZE(ad->rates));
         for (int i=0; i < size; i++) {
+#ifdef AIRPORT_WCL
+            struct apple80211_rate &apple_rate = ad->rates[i];
+#else
             struct apple80211_rate apple_rate = ad->rates[i];
+#endif
             apple_rate.version = APPLE80211_VERSION;
             apple_rate.rate = ic->ic_bss->ni_rates.rs_rates[i];
             apple_rate.flags = 0;
@@ -668,7 +691,9 @@ getRSSI(struct apple80211_rssi_data *rd)
 IOReturn AirportMtk7922SkywalkInterface::
 getRSN_IE(struct apple80211_rsn_ie_data *data)
 {
-#ifdef USE_APPLE_SUPPLICANT
+#ifdef AIRPORT_WCL
+    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(10), data);
+#elif defined(USE_APPLE_SUPPLICANT)
     struct ieee80211com *ic = fHalService->get80211Controller();
     if (ic->ic_bss == NULL || ic->ic_bss->ni_rsnie == NULL) {
         return kIOReturnError;
@@ -691,7 +716,9 @@ getRSN_IE(struct apple80211_rsn_ie_data *data)
 IOReturn AirportMtk7922SkywalkInterface::
 setRSN_IE(struct apple80211_rsn_ie_data *data)
 {
-#ifdef USE_APPLE_SUPPLICANT
+#ifdef AIRPORT_WCL
+    return _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(9), data);
+#elif defined(USE_APPLE_SUPPLICANT)
     struct ieee80211com *ic = fHalService->get80211Controller();
     if (!data)
         return kIOReturnError;
@@ -1123,3 +1150,26 @@ getSCAN_RESULT(struct apple80211_scan_result *sr)
 
     return kIOReturnSuccess;
 }
+
+#ifdef AIRPORT_WCL
+IOReturn AirportMtk7922SkywalkInterface::getHW_ADDR(apple80211_hw_mac_address *data)
+{
+    if (!data) return kIOReturnBadArgument;
+    AirportWCL::HardwareAddress value;
+    if (!AirportWCL::copyHardwareAddress(wclPermanentMAC, value)) return kIOReturnNotReady;
+    memcpy(data, &value, sizeof(value));
+    return kIOReturnSuccess;
+}
+
+#if __IO80211_TARGET == __MAC_15_2
+IOReturn AirportMtk7922SkywalkInterface::setMacAddress(ether_addr &address)
+{
+    return instance->setHardwareAddress(&address, IEEE80211_ADDR_LEN);
+}
+#else
+IOReturn AirportMtk7922SkywalkInterface::setMacAddress(mloAddrArray &addresses)
+{
+    return instance->setHardwareAddress(&addresses, IEEE80211_ADDR_LEN);
+}
+#endif
+#endif

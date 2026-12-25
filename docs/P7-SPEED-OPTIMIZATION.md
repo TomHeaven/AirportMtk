@@ -4,6 +4,8 @@
 > 目标平台：macOS 14.8.5 Sonoma（MacPro7,1，OpenCore 引导），MediaTek MT7922 `14c3:0616`（en3，VHT80 2SS MCS9）与 Intel AX210 / `AirportItlwm` 2.3.0（en2）共存，同一 AP（Home，`e8:9f:80:e8:73:54`，ch149，cf1=5775）。
 > 测量工具：`tools/wifi_bench.py --runs 3 --secs 3`（HuaweiCloud `ls-lR.gz`，3 s 单流、en2/en3 交替、前后绑定接口 ping 网关探活）。
 > 详细寄存器/固件排查过程见 [PERFORMANCE.md](PERFORMANCE.md)；验收矩阵见 [ACCEPTANCE.md](ACCEPTANCE.md)。
+>
+> **2026-12-24 23:30 重要更新（本文历史结论更正）**：§0/§2.1/§4 中“~3.4 ms/PPDU 为 MT7922 固件/MAC 固有、无法消除”的结论已被推翻并修复：① MT7922 TMAC/AGG/ARB 实际使用 **mt7916 偏移**（旧 mt7915 偏移读写无效）；② 真实 `ODTR(0x40cc)` 规范值 `0x001c003c` 使 tx_delay 107→74；③ 真实 `AGG PCR1(0x2044)` 默认 `0x1`（RTS/protection 阈值未初始化）造成剩余 ~2.3ms，Linux `PROTECT_CTRL` 规范编码 `0x0100092b` 并需在 macSetTiming/assocSetup/S_RUN 直接重写（+2s watchdog）。真机验证：**tx_delay 3–4、ping en3 2.6–2.8ms（en2 ~1.9ms）**，详见 [PERFORMANCE.md §5.7](PERFORMANCE.md)。因此 §4 仅作历史排查记录，不再代表当前瓶颈。
 
 ## 0. 结论摘要
 
@@ -12,11 +14,12 @@
 | 早期基线（2026-12-23 白天） | 1.4–2.5 MB/s（aliyun） | 初始驱动，瓶颈在协商/软件解密/DMA/热路径 |
 | 性能里程碑（2026-12-23 夜） | 6.6–9.9 MB/s（干净窗口） | VHT80 2SS MCS9、表驱动 AES+原地 CCMP、cacheable DMA、RX 热路径优化 |
 | TX A-MPDU BA 前 | 11.7–13.2 MB/s（vs en2 20.8–26.8，ratio 0.41–0.52） | RX/链路已就绪，上行仍单帧发送、3.4 ms/PPDU 前等待无法摊薄 |
-| **TX A-MPDU BA 默认启用后（当前）** | **23–30 MB/s（约 185–240 Mbps），峰值 33.30 MB/s（266 Mbps）** | TX originator BA 聚合，单帧延迟被按 PPDU 摊薄；`MtkTxs free` msdu/pkts ≈ 4–10、retry ≈ 0 |
+| **TX A-MPDU BA 默认启用后** | **23–30 MB/s（约 185–240 Mbps），峰值 33.30 MB/s（266 Mbps）** | TX originator BA 聚合，单帧延迟被按 PPDU 摊薄；`MtkTxs free` msdu/pkts ≈ 4–10、retry ≈ 0 |
+| **2026-12-24 23:45（3.4ms 根因修复后）** | **23.5–27.5 MB/s 常见；`pcr1_recovered` 中位 26.04 MB/s，ratio 1.205（en3 反超 en2）** | mt7916 偏移 + ODTR 0x001c003c + AGG PCR1 0x0100092b 重写；tx_delay 3–4、ping en3 2.6–2.8ms；AP `.54` 偶发 RA 降速到 MCS4–8 属环境波动 |
 
 - **累计口径**（02:15:35 TX BA on 起 runs≥3，仅排除 TX BA off，截至 12:36 追加 p7-check-38..48 共 66 次）：66 次多-run ratio **中位 0.890 / 均值 0.953**（均值按各样本 ratio 中位取平均，与历史口径一致）；排除实验恢复行 64 次中位 0.889；en2 干净窗口（en2 中位 ≥28 MB/s）38 次 ratio **中位 0.820（0.676–1.032）**；en2 偏慢/上游波动时 en3 24–33 MB/s 可反超（>1×；p7-check-43/45/46/48 en3 反超，48 单次最高 31.30 MB/s）。
-- **剩余差距**：MT7922 固件/MAC 固有 **~3.4 ms/PPDU TX 前等待**（`TXS tx_delay ≈ 99 + 8×AIFS`，单位 ≈32 µs）。驱动可见寄存器/队列/EDCA/AWSCR/WFDMA DMASHDL 等已系统排除（见 §4）。TX A-MPDU BA 通过把多个上行帧（TCP ACK 等）聚合进同一 PPDU，将该等待按 PPDU 而非按帧摊薄，是当前最大单项收益（同 boot A/B +25–30%）。
-- **低速样本归因**（146 条 en3 单次记录）：低速（<22 MB/s）中 56% 为 `rx_dup=0/rx_gap=0`，高速（≥25 MB/s）中 51% 为 `rx_dup=0` → 低速主要来自上游/服务器/AP 调度与环境波动（且叠加 3.4 ms TX 等待），并非驱动侧丢帧或重复。
+- **延迟瓶颈已解决（2026-12-24 23:30）**：原 ~3.4ms/PPDU TX 前等待实为 mt7916 寄存器偏移误用 + ODTR 默认值 + AGG PCR1 未初始化（详见 PERFORMANCE §5.7），修复后 tx_delay 3–4 / ping en3 2.6–2.8ms；TX A-MPDU BA 继续提供聚合收益（+25–30%）。吞吐仍随 AP/上游环境（如 `.54` RA 临时降到 MCS4–8）波动。
+- **低速样本归因**（146 条 en3 单次记录）：低速（<22 MB/s）中 56% 为 `rx_dup=0/rx_gap=0`，高速（≥25 MB/s）中 51% 为 `rx_dup=0` → 低速主要来自上游/服务器/AP 调度与环境波动（修复前还叠加 3.4 ms TX 等待；修复后仍观察到 AP `.54` 临时降到 MCS4–8 数分钟后恢复），并非驱动侧丢帧或重复。
 
 ---
 
@@ -51,7 +54,7 @@
   4. **ADDBA Response 窗口 clamp**：AP 回复 `bufsz=64`（`MtkBaResp="status=0 tid=3 bufsz=64 policy=1 amsdu=1"`）；net80211 `ieee80211_recv_addba_resp()` 采用 `min(请求 256, 响应 bufsz)` → 硬件窗口=64。此前固定 256 超出 AP 重排窗口，导致 ~0.78 retry/msdu；clamp 后 retry ≈ 0。
   5. 重连/重关联：`assocSetup()` 清 `fTxBaActive/fTxBaPending/fTxBaPortSeen`，`MTTB0` 重置 net80211 `ni_tx_ba`；重连后自动重新 ADDBA（`MtkTxBa op=start ... win=64 active=1`、`MtkTxBaState act0=1 st0=2`）。
 - **效果**：同 boot A/B `txba-off-ab` vs `txba-on-3`/`txba-auto`：en3 19.5–20.6 → 24.9–29.8 MB/s（+25–30%）；`MtkTxs free` msdu/pkts ≈ 7–10（硬件聚合生效）；txlat avg 6.2 ms（off 12.3 ms）；ping 保持 ~5.5–6.5 ms。
-- **为什么是“逼近 Intel”的关键**：3.4 ms 是 MT7922 固件/MAC 固有等待，驱动无法消除（见 §4），但 BA 让等待按 PPDU 计费而非按帧计费，ACK 密集的上行不再被单帧等待淹没。
+- **为什么是“逼近 Intel”的关键**：BA 让每 PPDU 等待按 PPDU 计费而非按帧计费，ACK 密集的上行不再被单帧等待淹没（注：该 3.4 ms 等待后来已定位为 mt7916 偏移 + ODTR + PCR1 问题并修复为 3–4 units，见 PERFORMANCE §5.7）。
 
 ### 2.2 VHT80 2SS MCS9 与信道/RLM 时序
 - 5 GHz 信道 flags 支持 HT40U/D、VHT20/40/80；`ic_htcaps |= CBW20_40`；`ic_vhtcaps` 含 80 MHz/SGI/2SS MCS0–9；`PHY_MODE_AC`；`STA_REC_VHT`/`WTBL_VHT` TLV。
@@ -84,7 +87,7 @@
 | `rxPollDataRing` 单次上限 `MTRP` 16 | 明显变差（18.1 MB/s）；32–256 无显著差异，保持 256 |
 | RX flush 预算 `MTBZ` 32/64/128/256 | 32 变差（51 seg/ack、15 MB/s）；≥64 在噪声内；batch 32/64/128/256 无稳定收益；保持 64 |
 | 跨 poll 累积 `MTAC` | 可增大 if_input 批，但延迟/脆弱性增加，未作为默认 |
-| BSS IFS_TIME slot 20/9、TMAC/AGG/ARB 寄存器、TCR0/TFCR0/PCR0/MRCR/TRCR0/ATCR/ICR0、EDCA TXOP、keepalive pacer | 不改变 3.4 ms tx_delay 或吞吐变差 |
+| BSS IFS_TIME slot 20/9、旧偏移 TMAC/AGG/ARB 寄存器、TCR0/TFCR0/旧偏移 PCR0/MRCR/TRCR0/ATCR/ICR0、EDCA TXOP、keepalive pacer | 旧偏移测试不改变 tx_delay 或吞吐变差；真实 mt7916 偏移 + ODTR + PCR1 已在 2026-12-24 23:30 修复（PERFORMANCE §5.7） |
 | AGG_AWSCR0 位域 | bit10 必需（清则调度停滞）；bit14 只会 *增加* tx_delay（+22 units ≈ +0.7 ms）；其余无效/只读；无法降低基等待 |
 | 特殊 LMAC 队列 ALT0/BMC0/BCN0/PSMP0 | ALT0 可发但 txdel 137–143 更慢；BMC0/BCN0/PSMP0 被固件丢弃 → 无可用旁路 |
 | WFDMA DMASHDL BYPASS / 初始化顺序 | 运行时 A/B 无差异（txdel 105–107、ping 6.10 vs 6.02 ms、交错单-run 中位 OFF 26.93 vs ON 25.72）；仅将 init 顺序对齐 Linux（`MtkDmasdInit=ext0=28c0049f sw=10000000`） |
@@ -94,12 +97,14 @@
 
 ---
 
-## 4. 当前瓶颈：MT7922 固件/MAC 的 ~3.4 ms/PPDU TX 前等待
+## 4. 历史记录：原 ~3.4 ms/PPDU TX 前等待的排查与最终根因（已解决）
 
-- **量化**：TXS `tx_delay ≈ 99 + 8×AIFS`（AIFS=1 时 105–107 units）；1 unit ≈ 32–40 µs（由 AWSCR bit14 +22 units ↔ ping +0.865 ms、以及 AIFS 1→5 +31 units ↔ ping +0.848 ms 交叉确认），107 units ≈ 3.4 ms。
-- **已排除（驱动可见范围）**：EDCA/AIFS/CW/TXOP、TMAC/AGG/ARB、TCR0/TFCR0/PCR0/MRCR/TRCR0/ATCR/ICR0、AWSCR0/1、WFDMA DMASHDL 与 GLO_CFG、特殊 LMAC 队列、BSS IFS_TIME、RX poll/flush 预算、PS/deep-sleep（`mcuSetDeepSleep(0)`/`mcuSetPsProfile(0)`）。MCU 侧 `SET_DRR_CTRL`、`BSS_ABORT/SET_BSS_CONNECTED` 等 Linux 仅 AP 路径的命令在 STA 模式无对应定时器。
-- **影响**：单 PPDU 延迟使 en3 ping RTT ≈ 5.5–6.5 ms（en2 ≈ 2 ms）；下载吞吐受“每 3.4 ms 一个 PPDU × PPDU 内聚合帧数”上限约束，与 AP 下行 A-MPDU（~38–54 MPDU/PPDU）无关，主要是上行 ACK 聚合度。
-- **可继续探索的方向（低确定性）**：固件镜像内部 TX 调度/定时参数；MCU 未发送的 TLV/命令；固件版本替换（风险高）；或接受该固件固有延迟，通过 TX BA 已获得当前最大可行动收益。
+> **2026-12-24 23:30 更新**：本节保留历史排查过程供审计，但“固件/MAC 固有、无法消除”的旧结论已被推翻。最终根因与修复见 [PERFORMANCE.md §5.7](PERFORMANCE.md)：MT7922 TMAC/AGG/ARB 实为 mt7916 偏移；ODTR 规范 0x001c003c 将 107→74；AGG PCR1 默认 0x1 经 macSetTiming/assocSetup/S_RUN 重写 0x0100092b（+2s watchdog）后 tx_delay 3–4、ping 2.6–2.8ms。下方记录中的“已排除 TMAC/AGG/ARB”等均因当时使用了错误的 mt7915 偏移而无效。
+
+- **原量化**：TXS `tx_delay ≈ 99 + 8×AIFS`（AIFS=1 时 105–107 units），107 units ≈ 3.4 ms；旧排查中 TMAC/AGG/ARB 旧偏移读回 0，实际未命中真实寄存器。
+- **原排除项（历史记录）**：EDCA/AIFS/CW/TXOP、旧偏移 TMAC/AGG/ARB、TCR0/TFCR0/旧偏移 PCR0/MRCR/TRCR0/ATCR/ICR0、AWSCR0/1、WFDMA DMASHDL 与 GLO_CFG、特殊 LMAC 队列、BSS IFS_TIME、RX poll/flush 预算、PS/deep-sleep。
+- **修复后**：单 PPDU 等待不再限制 ping/吞吐；en3 ping ≈ 2.6–2.8ms，吞吐基准回到 23–34 MB/s 区间（随 AP/上游波动）。
+- **后续方向**：固定 BSSID/本地基准隔离 AP mesh 节点与上游；A-MSDU/A-MPDU 聚合优化；AP `.54` 偶发 RA 降速观察。
 
 ---
 

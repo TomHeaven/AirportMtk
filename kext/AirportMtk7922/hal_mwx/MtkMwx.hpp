@@ -25,6 +25,9 @@
 #include <HAL/MtkDriverInfo.hpp>
 #include <HAL/MtkDriverController.hpp>
 #include <compat.h>
+#include "MwxHwType.h"
+#include "MwxFwNames.h"
+#include "MwxDmaLayout.h"
 
 class IOBufferMemoryDescriptor;
 class IODMACommand;
@@ -53,6 +56,13 @@ public:
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
     struct ieee80211com *get80211Controller() override;
+#ifdef AIRPORT_WCL
+    IOReturn setScanHomeAwayTime(uint32_t milliseconds) override {
+        if (fIc != NULL)
+            fIc->ic_wcl_scan_away_time_ms = milliseconds;
+        return kIOReturnSuccess;
+    }
+#endif
     MtkDriverInfo *getDriverInfo() override;
     MtkDriverController *getDriverController() override;
 
@@ -105,6 +115,7 @@ public:
     // P2 hardware state (B1/B3)
     bool hwReady() const { return fHwMapped; }
     uint32_t hwChipId() const { return fChipId; }
+    MwxHwType hwType() const { return fHwType; }
     uint32_t hwRev() const { return fHwRev; }
 
 private:
@@ -219,6 +230,8 @@ private:
     uint32_t readTsfLo(void);
     int mcuSetPsProfile(uint8_t ps_state);
     int mcuSetMacEnable(int band, int enable);
+    int mcuSetRtsThreshold(uint32_t len_thresh, uint32_t pkt_thresh);
+    void macApplyRtsThresh(const char *where);
     int mcuSetChannelDomain(struct ieee80211com *ic);
     int mcuSetRateTxpower();
     int mcuRateTxpowerBand(int band, const uint8_t *chans, int n_chans, int is_last);
@@ -390,6 +403,9 @@ private:
     void *fOrigDeleteKey;
     bool fInKeyUpdate;
     bool fHwCrypto;
+    bool fHwCryptoOrig;      /* orig state for MTHW A/B */
+    int fHwCryptoReq;        /* MTHW request: -1 none, 0 off, 1 on, 2 query */
+    uint64_t fHwCryptoRevertTick; /* auto-revert deadline (0 = none) */
     bool fKeyPairValid, fKeyGroupValid;
     bool fTxForceFixed;     /* diag: force fixed rate for next TX frame */
     bool fTxNoStatus;       /* diag: skip TX_STATUS_HOST for current ping */
@@ -407,6 +423,14 @@ private:
     int fExpPktFmt;        /* experiment: TXD0 pkt fmt override (-1 CT) */
     int fDbgReq;           /* pending debug command (1 bcnft,2 rxpath,3 bsswtbl,4 regdump,5-8 bss slot) */
     int fBssSlotOverride;  /* temporary IFS_TIME slot override (-1 default 9) */
+    uint8_t fBssidPin[6];  /* MTBP: optional pinned AP BSSID (all-zero = off) */
+    uint8_t fBssidPinReq[6]; /* pending MTBP request */
+    int fBssidPinReqFlag;  /* 1 = pending MTBP request */
+    uint32_t fBssidPinFixes; /* DESBSSID self-heal reassertions */
+    int fBssidPinBgReq;    /* MTBP...b: use roaming bgscan instead of full scan */
+    int fBgScanRoam;       /* last bgscan was an auto-roam all-channel scan */
+    int fRoamReq;          /* 1 = pending MTRM forced roaming bgscan */
+    uint32_t fRoamReqCount; /* number of forced roam requests */
     char fCountryIE[3];    /* P8: 802.11d Country IE learned (alpha-2 + NUL) */
     uint32_t fCountrySrc;  /* P8: 0 none, 1 scan, 2 assoc resp, 3 own beacon */
     uint32_t fCountryUpdates; /* P8: country changes observed */
@@ -419,6 +443,22 @@ private:
     uint32_t fDmasdSaveSw;   /* MTDM: saved DMASHDL_SW_CONTROL */
     uint64_t fDmasdTick;     /* MTDM: tick when DMASHDL was changed */
     int fDmasdState;         /* MTDM: 1 = experiment applied (auto-revert) */
+    uint32_t fArbAcSave[2];  /* MTAM: saved ARB_AC_MODE per band */
+    uint64_t fArbAcTick;     /* MTAM: tick when ARB_AC_MODE was changed */
+    int fArbAcState;         /* MTAM: 1 = experiment applied (auto-revert) */
+    uint32_t fArbAcLast;     /* MTAM: last value written (diagnostic) */
+    uint32_t fGloSave;       /* MTGC: saved WFDMA0_GLO_CFG */
+    uint64_t fGloTick;       /* MTGC: tick when GLO_CFG was changed */
+    int fGloState;           /* MTGC: 1 = experiment applied (auto-revert) */
+    uint32_t fRegAddr;       /* MTRD/MTRB: register address to read */
+    uint32_t fRegCount;      /* MTRB: number of registers (1..32) */
+    uint32_t fRegWrAddr[4];  /* MTRW: addresses being written (up to 4) */
+    uint32_t fRegWrVal;      /* MTRW: value to write (command scalar) */
+    uint32_t fRegWrSave[4];  /* MTRW: saved original values */
+    uint64_t fRegWrTick[4];  /* MTRW: tick when each register was written */
+    int fRegWrState[4];      /* MTRW: 1 = slot active (auto-revert 8s) */
+    uint64_t fRtsCheckTick;  /* periodic PCR1 self-heal timer */
+    uint32_t fRtsFixCount;   /* number of PCR1 self-heal rewrites */
     int fRegSaveOk;
     int fRxBudget;         /* RX frames processed per poll (MTBZ marker) */
     int fRxBudgetChg;
@@ -499,6 +539,7 @@ private:
     uint8_t fNicNss;
     uint8_t fNicHwPath;
     char fFwVer[16];
+    char fFwBuild[16];
 
     struct ieee80211com *fIc;
     bool fAttached;
@@ -509,6 +550,7 @@ private:
     bus_space_handle_t fBarHandle;
     bus_size_t fBarSize;
     uint32_t fChipId;
+    MwxHwType fHwType;
     uint32_t fHwRev;
     bool fHwMapped;
     bool fPmHandshakeFailed;    /* MCU hung at probe; try NIC_POWER_CTRL restart after DMA init */

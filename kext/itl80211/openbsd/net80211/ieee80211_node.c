@@ -463,6 +463,31 @@ ieee80211_ess_adjust_rssi(struct ieee80211com *ic, struct ieee80211_node *ni)
     return rssi;
 }
 
+/* Rooftop/BSS bandwidth bonus: favour wider channels when RSSI/band tie.
+ * VHT160 (+12) > VHT80/80+80 (+6) > VHT20/40 or HT40 (+3/2) > HT20 (+1). */
+static int
+ieee80211_bss_bw_bonus(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    if (ni == NULL || ni->ni_chan == NULL)
+        return 0;
+    if (ieee80211_node_supports_vht(ni)) {
+        if (ic != NULL &&
+            (ic->ic_vhtcaps & IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_MASK) &&
+            ni->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_160MHZ &&
+            (ni->ni_vhtcaps & IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_MASK))
+            return 12;
+        if (ni->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_80MHZ ||
+            ni->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_80P80MHZ)
+            return 6;
+        if (ni->ni_htcaps & IEEE80211_HTCAP_CBW20_40)
+            return 3;
+        return 1;
+    }
+    if (ieee80211_node_supports_ht(ni))
+        return (ni->ni_htcaps & IEEE80211_HTCAP_CBW20_40) ? 2 : 1;
+    return 0;
+}
+
 int
 ieee80211_ess_calculate_score(struct ieee80211com *ic,
                               struct ieee80211_node *ni)
@@ -497,6 +522,28 @@ ieee80211_ess_calculate_score(struct ieee80211com *ic,
         score++;
     if (ieee80211_node_supports_vht(ni))
         score++;
+
+    /* Bandwidth score: 160MHz/80MHz/40MHz/20MHz tie-break. */
+    if (ieee80211_node_supports_vht(ni)) {
+        if ((ic->ic_vhtcaps & IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_MASK) &&
+            ni->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_160MHZ &&
+            (ni->ni_vhtcaps & IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_MASK))
+            score += 6;
+        else if (ni->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_80MHZ ||
+                 ni->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_80P80MHZ)
+            score += 4;
+        else if (ni->ni_htcaps & IEEE80211_HTCAP_CBW20_40)
+            score += 2;
+        else
+            score += 1;
+    } else if (ieee80211_node_supports_ht(ni)) {
+        score += (ni->ni_htcaps & IEEE80211_HTCAP_CBW20_40) ? 2 : 1;
+    }
+    /* Mild preference for UNII-3 ch>=149 on 5GHz (same convention as
+     * ieee80211_node_choose_bss) when other factors tie. */
+    if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) &&
+        ieee80211_chan2ieee(ic, ni->ni_chan) >= 149)
+        score += 1;
     
     /* Boost this AP if it had no auth/assoc failures in the past. */
     if (ni->ni_fails == 0)
@@ -1054,7 +1101,11 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
 {
     u_int8_t rate;
     int fail;
-    
+
+#ifdef AIRPORT_WCL
+    if (!ic->ic_wcl_join_requested)
+        return IEEE80211_NODE_ASSOCFAIL_ESSID;
+#endif
     fail = 0;
     if ((ic->ic_flags & IEEE80211_F_BGSCAN) == 0 &&
         isclr(ic->ic_chan_active, ieee80211_chan2ieee(ic, ni->ni_chan)))
@@ -1290,7 +1341,10 @@ ieee80211_node_join_bss(struct ieee80211com *ic, struct ieee80211_node *selbs, i
         XYLog("%s ic_state=%d\n", __FUNCTION__, ic->ic_state);
         
         timeout_del(&ic->ic_bgscan_timeout);
-        ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+        /* Leaving RUN/joining: no bgscan is running any more, clear the
+         * cache-scan auto-connect disable flag together with F_BGSCAN. */
+        ic->ic_flags &= ~(IEEE80211_F_BGSCAN |
+                          IEEE80211_F_DISABLE_BG_AUTO_CONNECT);
         
         if (!force_reauth) {
             /*
@@ -1362,9 +1416,11 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
                 int hi = ieee80211_chan2ieee(ic, ni->ni_chan) >= 149;
                 int curhi = selbs5 &&
                     ieee80211_chan2ieee(ic, selbs5->ni_chan) >= 149;
+                int bw = ieee80211_bss_bw_bonus(ic, ni);
+                int curbw = selbs5 ? ieee80211_bss_bw_bonus(ic, selbs5) : 0;
                 if (selbs5 == NULL ||
-                    (int)ni->ni_rssi + (hi ? 8 : 0) >
-                    (int)selbs5->ni_rssi + (curhi ? 8 : 0))
+                    (int)ni->ni_rssi + (hi ? 8 : 0) + bw >
+                    (int)selbs5->ni_rssi + (curhi ? 8 : 0) + curbw)
                     selbs5 = ni;
             }
         } else if (selbs == NULL || ni->ni_rssi > selbs->ni_rssi)
@@ -1389,9 +1445,11 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
     }
     if (selbs5 && (*ic->ic_node_checkrssi)(ic, selbs5))
         selbs = selbs5;
-    else if (selbs5 && selbs2)
-        selbs = (selbs5->ni_rssi >= selbs2->ni_rssi ? selbs5 : selbs2);
-    else if (selbs2)
+    else if (selbs5 && selbs2) {
+        int s5 = (int)selbs5->ni_rssi + ieee80211_bss_bw_bonus(ic, selbs5);
+        int s2 = (int)selbs2->ni_rssi + ieee80211_bss_bw_bonus(ic, selbs2);
+        selbs = (s5 >= s2 ? selbs5 : selbs2);
+    } else if (selbs2)
         selbs = selbs2;
     else if (selbs5)
         selbs = selbs5;
@@ -1678,6 +1736,18 @@ ieee80211_node_cleanup(struct ieee80211com *ic, struct ieee80211_node *ni)
     }
     ieee80211_ba_del(ni);
     ieee80211_ba_free(ni);
+    {
+        int tid, i;
+        for (tid = 0; tid < nitems(ni->ni_rx_ba); tid++) {
+            struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
+            if (ba->ba_buf != NULL) {
+                for (i = 0; i < IEEE80211_BA_MAX_WINSZ; i++)
+                    mbuf_freem(ba->ba_buf[i].m);
+                free(ba->ba_buf);
+                ba->ba_buf = NULL;
+            }
+        }
+    }
     if (ni->ni_unref_arg != NULL) {
         free(ni->ni_unref_arg);
         ni->ni_unref_arg = NULL;

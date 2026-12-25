@@ -10,6 +10,13 @@
 #define AirportMtk7922V2_hpp
 
 #include "Apple80211.h"
+#ifdef AIRPORT_WCL
+#if __IO80211_TARGET == __MAC_15_2
+#include <Airport/macOS15/FaultReporter.h>
+#else
+#include <Airport/macOS26/FaultReporter.h>
+#endif
+#endif
 
 #include "IOKit/network/IOGatedOutputQueue.h"
 #include <libkern/c++/OSString.h>
@@ -32,6 +39,13 @@ enum
 };
 
 #define kWatchDogTimerPeriod 1000
+#ifdef AIRPORT_WCL
+#define AIRPORT_LEGACY_OVERRIDE
+extern IOCommandGate *gMtkCommandGate;
+#define _fCommandGate gMtkCommandGate
+#else
+#define AIRPORT_LEGACY_OVERRIDE override
+#endif
 
 extern "C" {
 const char *convertApple80211IOCTLToString(signed int cmd);
@@ -68,8 +82,8 @@ public:
     virtual IOService* probe(IOService* provider, SInt32* score) override;
     virtual bool start(IOService *provider) override;
     virtual void stop(IOService *provider) override;
-    virtual IOReturn enable(IO80211SkywalkInterface *netif) override;
-    virtual IOReturn disable(IO80211SkywalkInterface *netif) override;
+    virtual IOReturn enable(IO80211SkywalkInterface *netif) AIRPORT_LEGACY_OVERRIDE;
+    virtual IOReturn disable(IO80211SkywalkInterface *netif) AIRPORT_LEGACY_OVERRIDE;
     virtual IOReturn setHardwareAddress(const void *addr, UInt32 addrBytes) override;
     virtual IOReturn getHardwareAddress(IOEthernetAddress* addrP) override;
     virtual IOReturn getPacketFilters(const OSSymbol *group, UInt32 *filters) const override;
@@ -84,6 +98,10 @@ public:
     virtual IONetworkInterface * createInterface() override;
     virtual bool configureInterface(IONetworkInterface *netif) override;
     virtual UInt32 outputPacket(mbuf_t, void * param) override;
+#ifdef AIRPORT_WCL
+    UInt32 enqueuePacket(mbuf_t);
+    static IOReturn outputPacketGated(OSObject *, void *, void *, void *, void *);
+#endif
 #ifdef __PRIVATE_SPI__
     virtual IOReturn outputStart(IONetworkInterface *interface, IOOptionBits options) override;
     virtual IOReturn networkInterfaceNotification(
@@ -104,7 +122,14 @@ public:
     void disableAdapter(IONetworkInterface *netif);
     bool initCCLogs();
     
+#ifdef AIRPORT_WCL
+    virtual IOWorkLoop *getWorkLoop() const override;
+    virtual IO80211WorkQueue *getWorkQueue() const override;
+    virtual CCLogStream *getLogger() const override { return driverLogger; }
+    CCLogStream *driverLogger;
+#else
     virtual IO80211WorkQueue *getWorkQueue() override;
+#endif
     virtual bool requiresExplicitMBufRelease() override {
         return false;
     }
@@ -121,11 +146,15 @@ public:
     
     virtual bool getLogPipes(CCPipe**, CCPipe**, CCPipe**) override;
     
+#ifdef AIRPORT_WCL
+    virtual CommonFaultReporter *getFaultReporterFromDriver() override;
+#else
     virtual void *getFaultReporterFromDriver() override;
-    
-    virtual SInt32 apple80211_ioctl(IO80211SkywalkInterface *,unsigned long,void *, bool, bool) override;
-    virtual SInt32 apple80211SkywalkRequest(UInt,int,IO80211SkywalkInterface *,void *) override;
-    virtual SInt32 apple80211SkywalkRequest(UInt,int,IO80211SkywalkInterface *,void *,void *) override;
+#endif
+
+    virtual SInt32 apple80211_ioctl(IO80211SkywalkInterface *,unsigned long,void *, bool, bool) AIRPORT_LEGACY_OVERRIDE;
+    virtual SInt32 apple80211SkywalkRequest(UInt,int,IO80211SkywalkInterface *,void *) AIRPORT_LEGACY_OVERRIDE;
+    virtual SInt32 apple80211SkywalkRequest(UInt,int,IO80211SkywalkInterface *,void *,void *) AIRPORT_LEGACY_OVERRIDE;
 
     bool createMediumTables(const IONetworkMedium **primary);
     void releaseAll();
@@ -204,7 +233,11 @@ public:
     IOPCIDevice *pciNub;
     IONetworkStats *fpNetStats;
     AirportMtk7922EthernetInterface *bsdInterface;
+#ifdef AIRPORT_WCL
+    IO80211InfraInterface *fNetIf;
+#else
     IO80211SkywalkInterface *fNetIf;
+#endif
     IOWorkLoop *fWatchdogWorkLoop;
     MtkHalService *fHalService;
     
@@ -257,7 +290,16 @@ public:
     CCPipe *driverDataPathPipe;
     CCPipe *driverSnapshotsPipe;
     
+#ifdef AIRPORT_WCL
+    bool driverLogPipeStarted = false;
+    bool driverDataPathPipeStarted = false;
+    bool driverSnapshotsPipeStarted = false;
+    CCStream *driverFaultStream;
+    CCFaultReporter *driverCoreFaultReporter;
+    IO80211FaultReporter *driverFaultReporter;
+#else
     CCStream *driverFaultReporter;
+#endif
 };
 
 #endif /* AirportMtk7922V2_hpp */

@@ -66,6 +66,23 @@ rm -f "$MP/EFI/OC/Kexts/._AirportMtk7922.kext" 2>/dev/null || true
 
 # 4) 确保 config.plist 条目存在
 python3 -I "$PROJECT/tools/oc_add_kext.py" "$MP/EFI/OC/config.plist" >/dev/null || fail "oc_add_kext failed"
+
+# 4b) 可选：部署 MediaTek 蓝牙固件加载器并临时禁用 Intel 蓝牙（MTK_DEPLOY_BT=1）
+if [ "${MTK_DEPLOY_BT:-0}" = "1" ]; then
+    BT_DIR="$PROJECT/bluetooth/SimpleMtkBtFw/build/Release"
+    for k in SimpleMtkBtFw SimpleMtkBtPatcher; do
+        [ -d "$BT_DIR/$k.kext" ] || fail "BT kext not built: $BT_DIR/$k.kext (run sh bluetooth/build_bt.sh)"
+        COPYFILE_DISABLE=1 rm -rf "$MP/EFI/OC/Kexts/$k.kext" "$MP/EFI/OC/Kexts/._$k.kext"
+        COPYFILE_DISABLE=1 cp -RX "$BT_DIR/$k.kext" "$MP/EFI/OC/Kexts/" || fail "copy $k.kext failed"
+        rm -f "$MP/EFI/OC/Kexts/._$k.kext" 2>/dev/null || true
+    done
+    python3 -I "$PROJECT/tools/oc_bt_patch.py" "$MP/EFI/OC/config.plist" >/dev/null || fail "oc_bt_patch failed"
+    if [ "${MTK_HIDE_INTEL_BT:-0}" = "1" ]; then
+        UTB="$MP/EFI/OC/Kexts/UTBMap.kext/Contents/Info.plist"
+        [ -f "$UTB" ] || fail "UTBMap Info.plist not found: $UTB"
+        python3 -I "$PROJECT/tools/oc_usb_disable_intel_bt.py" "$UTB" >/dev/null || fail "oc_usb_disable_intel_bt failed"
+    fi
+fi
 plutil -lint "$MP/EFI/OC/config.plist" >/dev/null || fail "config.plist lint failed"
 
 # 5) 校验哈希一致

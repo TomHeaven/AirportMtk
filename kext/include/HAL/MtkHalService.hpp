@@ -51,6 +51,10 @@ public:
     /* P4: periodic RX / scan state-machine servicing (called from bridge timer) */
     virtual int pollRx() { return 0; }
 
+#ifdef AIRPORT_WCL
+    virtual IOReturn setScanHomeAwayTime(uint32_t) { return kIOReturnUnsupported; }
+#endif
+
     virtual void free() override;
 
 public:

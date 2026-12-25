@@ -122,8 +122,11 @@ ieee80211_begin_bgscan(struct _ifnet *ifp)
         ic->ic_flags &= ~IEEE80211_F_DISABLE_BG_AUTO_CONNECT;
         if (ifp->if_flags & IFF_DEBUG)
             XYLog("%s: begin background scan\n", ifp->if_xname);
-        
+
         /* Driver calls ieee80211_end_scan() when done. */
+    } else {
+        /* No scan is running; never leave auto-connect disabled. */
+        ic->ic_flags &= ~IEEE80211_F_DISABLE_BG_AUTO_CONNECT;
     }
 }
 
@@ -152,6 +155,11 @@ ieee80211_begin_cache_bgscan(struct _ifnet *ifp)
     if (ic->ic_bgscan_start != NULL && ic->ic_bgscan_start(ic) == 0) {
         ic->ic_flags |= IEEE80211_F_BGSCAN;
         DPRINTF(("%s: begin cache background scan\n", ifp->if_xname));
+    } else {
+        /* Driver rejected/busy (e.g. scan cooldown): a cache scan is not
+         * running, so clear the auto-connect disable flag instead of
+         * leaving it latched indefinitely. */
+        ic->ic_flags &= ~IEEE80211_F_DISABLE_BG_AUTO_CONNECT;
     }
 }
 
