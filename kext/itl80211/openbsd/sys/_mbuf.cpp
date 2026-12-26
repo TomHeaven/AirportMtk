@@ -75,9 +75,12 @@ struct MtkTcpFlow {
     uint32_t sip, dip;
     uint16_t sport, dport;
     uint32_t expected;
+    uint32_t last_use;
     uint8_t used;
 };
-static MtkTcpFlow gMtkTcpFlows[16];
+#define MTK_TCP_FLOW_N 64
+static MtkTcpFlow gMtkTcpFlows[MTK_TCP_FLOW_N];
+static uint32_t gMtkTcpFlowTick;
 
 static inline uint16_t mtk_be16(const uint8_t *p)
 {
@@ -332,35 +335,56 @@ mtk_tcp_diag_rx_pkt(const uint8_t *p, size_t len)
     gMtkTcpRx.last_len = payload;
     if (wscale >= 0 && (flags & 0x02) && payload == 0)
         gMtkTcpRx.win_scale = (uint8_t)wscale;
-    if (payload == 0)
-        return;
-    gMtkTcpRx.data_frames++;
-    gMtkTcpRx.bytes += payload;
 
+    /* Track connections even for pure SYN/SYN-ACK/FIN/RST so reused 5-tuples
+     * do not look like giant sequence gaps, and use a 64-entry LRU table
+     * (the old 16-entry fixed table never evicted stale connections). */
+    uint32_t ftick = ++gMtkTcpFlowTick;
     MtkTcpFlow *fl = NULL;
-    int freeidx = -1;
-    for (int i = 0; i < 16; i++) {
+    int freeidx = -1, lruidx = 0;
+    uint32_t lru_tick = 0xffffffffU;
+    for (int i = 0; i < MTK_TCP_FLOW_N; i++) {
         MtkTcpFlow *f = &gMtkTcpFlows[i];
         if (f->used && f->sip == sip && f->dip == dip &&
             f->sport == sport && f->dport == dport) {
             fl = f;
             break;
         }
-        if (!f->used && freeidx < 0)
-            freeidx = i;
+        if (!f->used) {
+            if (freeidx < 0)
+                freeidx = i;
+        } else if (f->last_use < lru_tick) {
+            lru_tick = f->last_use;
+            lruidx = i;
+        }
     }
-    if (fl == NULL && freeidx >= 0) {
-        fl = &gMtkTcpFlows[freeidx];
+    bool syn = (flags & 0x02) != 0;
+    if (fl != NULL && syn) {
+        /* New connection reusing an old tuple: reset expected sequence. */
+        fl->expected = seq + 1;
+        fl->last_use = ftick;
+    }
+    if (fl == NULL) {
+        int idx = freeidx >= 0 ? freeidx : lruidx;
+        fl = &gMtkTcpFlows[idx];
         fl->sip = sip;
         fl->dip = dip;
         fl->sport = sport;
         fl->dport = dport;
-        fl->expected = seq;
+        fl->expected = seq + (syn ? 1U : 0U);
+        fl->last_use = ftick;
         fl->used = 1;
         gMtkTcpRx.flows++;
     }
-    if (fl == NULL)
+    if (payload == 0) {
+        if (flags & (0x01 | 0x04)) /* FIN or RST: release tuple */
+            fl->used = 0;
         return;
+    }
+    fl->last_use = ftick;
+    gMtkTcpRx.data_frames++;
+    gMtkTcpRx.bytes += payload;
+
     uint32_t end = seq + payload;
     if (seq == fl->expected) {
         gMtkTcpRx.in_order++;
@@ -387,6 +411,8 @@ mtk_tcp_diag_rx_pkt(const uint8_t *p, size_t len)
             fl->expected = end;
         }
     }
+    if (flags & (0x01 | 0x04))
+        fl->used = 0;
 }
 
 void

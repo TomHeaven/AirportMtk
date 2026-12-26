@@ -51,6 +51,11 @@ extern "C" {
 const char *convertApple80211IOCTLToString(signed int cmd);
 }
 
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+#include <HAL/MtkAwdlPeerIdentity.hpp>
+namespace MtkAwdl { struct VisitIntent; struct AnnouncementCompletions; enum class TxKind : uint8_t; }
+#endif
+
 class AirportMtk7922 : public IO80211Controller {
     OSDeclareDefaultStructors(AirportMtk7922)
 #define IOCTL(REQ_TYPE, REQ, DATA_TYPE) \
@@ -86,6 +91,27 @@ public:
     virtual IOReturn disable(IO80211SkywalkInterface *netif) AIRPORT_LEGACY_OVERRIDE;
     virtual IOReturn setHardwareAddress(const void *addr, UInt32 addrBytes) override;
     virtual IOReturn getHardwareAddress(IOEthernetAddress* addrP) override;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    IO80211VirtualInterface *getAwdlInterface() const { return fAwdlIf; }
+    IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool doorbell = true);
+    void flushAwdlData();
+    IOReturn setAwdlMacAddress(const uint8_t *, bool);
+    uint8_t getAwdlChannel(bool &allowed, uint8_t *visitHome = nullptr, uint8_t *windowChannel = nullptr);
+    void serviceAwdlSlots(const uint8_t *, const MtkAwdl::VisitIntent * = nullptr);
+    bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &);
+    void observeAwdlAction(mbuf_t, uint32_t channel, int32_t rssi);
+    void observeAwdlData(mbuf_t, uint32_t channel, bool batch = false, uint64_t rxTimeUS = 0);
+    void flushAwdlRx();
+    void awdlChannelChanged();
+    void awdlTxCompleted();
+    bool isMT7922();
+    IOReturn registerAwdlInterface(const ether_addr &requestedAddress);
+    static void awdlRxService(OSObject *owner, IOTimerEventSource *sender);
+    int awdlRxServiceWork();
+    virtual IO80211VirtualInterface* createVirtualInterface(ether_addr *ea, UInt role) override;
+    virtual SInt32 enableVirtualInterface(IO80211VirtualInterface *vif) override;
+    virtual SInt32 disableVirtualInterface(IO80211VirtualInterface *vif) override;
+#endif
     virtual IOReturn getPacketFilters(const OSSymbol *group, UInt32 *filters) const override;
     virtual IOReturn setPromiscuousMode(IOEnetPromiscuousMode mode) override;
     virtual IOReturn setMulticastMode(IOEnetMulticastMode mode) override;
@@ -271,6 +297,15 @@ public:
     bool magicPacketSupported;
     
     //AWDL
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    IO80211VirtualInterface *fAwdlIf = nullptr;
+    uint8_t fAwdlMac[6] = {0};
+    bool fAwdlEnabled = false;
+    IOLock *awdlRegistrationLock = nullptr;
+    bool awdlStopping = false;
+    IOTimerEventSource *awdlRxTimer = nullptr;
+    MtkAwdl::PeerIdentity awdlTestPeer;
+#endif
     uint8_t *syncFrameTemplate;
     uint32_t syncFrameTemplateLength;
     uint8_t awdlBSSID[6];

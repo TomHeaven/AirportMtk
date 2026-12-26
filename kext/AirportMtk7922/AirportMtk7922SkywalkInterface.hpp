@@ -177,7 +177,11 @@ public:
     virtual IOReturn getPRIVATE_MAC(apple80211_private_mac_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getRANGING_ENABLE(apple80211_ranging_enable_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getRANGING_START(apple80211_ranging_start_request_t *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    virtual IOReturn getAWDL_RSDB_CAPS(apple80211_rsdb_capability *) AIRPORT_SKYWALK_OVERRIDE;
+#else
     virtual IOReturn getAWDL_RSDB_CAPS(apple80211_rsdb_capability *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+#endif
     virtual IOReturn getTKO_PARAMS(apple80211_tko_params *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn getTKO_DUMP(apple80211_tko_dump *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
 #ifdef AIRPORT_WCL
@@ -301,7 +305,11 @@ public:
     virtual IOReturn setIE(apple80211_ie_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setWOW_TEST(apple80211_wow_test_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setSCANCACHE_CLEAR(void *) AIRPORT_SKYWALK_OVERRIDE;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    virtual IOReturn setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *) AIRPORT_SKYWALK_OVERRIDE;
+#else
     virtual IOReturn setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
+#endif
     virtual IOReturn setBT_COEX_FLAGS(apple80211_state_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setROAM(apple80211_sta_roam_data *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
     virtual IOReturn setHT_CAPABILITY(apple80211_ht_capability *) AIRPORT_SKYWALK_OVERRIDE { return kIOReturnUnsupported; }
@@ -417,11 +425,13 @@ public:
     
 #ifdef AIRPORT_WCL
     bool initWCL();
+    void debugSelfTestJoin();
     void free() override;
     void stopWCL();
     void handleWCLEvent(int, void *);
     void handleWCLLink(bool);
     void completeWCLScan();
+    bool wclScanPending() const { return scanPending; }
 private:
     static IOReturn wclCommand(OSObject *, void *, void *, void *, void *);
     struct CountryUpdate;
@@ -431,6 +441,7 @@ private:
     static IOReturn updateWCLLinkQualityGated(OSObject *, void *, void *, void *, void *);
     void deferWCLCountryUpdate();
     void updateWCLLinkQuality(bool = false);
+    void publishWCLDebug(const char *tag);
     static void wclJoinTimeout(OSObject *, IOTimerEventSource *);
     IOReturn beginWCLScan(apple80211ScanRequest *);
     void clearWCLPMKSA();
@@ -464,6 +475,10 @@ private:
     bool assocNotified;
     bool firstBeaconNotified;
     bool portAuthorized;
+    uint64_t wclLastAssocTick = 0;
+    uint64_t wclLastDeauthEvtTick = 0;
+    uint8_t wclFailBssid[6] = {};
+    uint32_t wclFailCount = 0;
     uint8_t wclPermanentMAC[6] = {};
     bool wclStopping;
 #endif

@@ -32,6 +32,7 @@ print("" if v is None else ("true" if v is True else ("false" if v is False else
 
 KEXT="$PROJECT/kext/build/Release/AirportMtk7922.kext"
 [ -d "$KEXT" ] || fail "kext not built: $KEXT"
+[ -x "$KEXT/Contents/MacOS/AirportMtk7922" ] || fail "kext executable missing (incomplete build): $KEXT/Contents/MacOS/AirportMtk7922"
 
 # 1) 定位 U 盘（含 TomU100 卷的物理盘）
 DEV="$(diskutil list 2>/dev/null | awk '/TomU100/ {print $NF; exit}')"
@@ -64,6 +65,22 @@ COPYFILE_DISABLE=1 rm -rf "$MP/EFI/OC/Kexts/AirportMtk7922.kext" "$MP/EFI/OC/Kex
 COPYFILE_DISABLE=1 cp -RX "$KEXT" "$MP/EFI/OC/Kexts/" || fail "copy kext failed"
 rm -f "$MP/EFI/OC/Kexts/._AirportMtk7922.kext" 2>/dev/null || true
 
+# 3b) 可选：同时部署 macOS 15 Sequoia 版本（OpenCore 按 MinKernel/MaxKernel 选择）
+SEQ_KEXT="$PROJECT/kext/build/sequoia-Release/AirportMtk7922.kext"
+if [ "${MTK_DEPLOY_AWDL:-0}" = "1" ]; then
+    SEQ_KEXT="$PROJECT/kext/build/sequoia-awdl-Release/AirportMtk7922.kext"
+fi
+SEQ_DEST="$MP/EFI/OC/Kexts/AirportMtk7922-Sequoia.kext"
+if [ "${MTK_DEPLOY_AWDL:-0}" = "1" ] && [ ! -x "$SEQ_KEXT/Contents/MacOS/AirportMtk7922" ]; then
+    fail "MTK_DEPLOY_AWDL=1 but sequoia-awdl kext missing: $SEQ_KEXT/Contents/MacOS/AirportMtk7922"
+fi
+if [ -d "$SEQ_KEXT" ]; then
+    [ -s "$SEQ_KEXT/Contents/MacOS/AirportMtk7922" ] || fail "sequoia kext binary missing/empty: $SEQ_KEXT/Contents/MacOS/AirportMtk7922 (build failed?)"
+    COPYFILE_DISABLE=1 rm -rf "$SEQ_DEST" "$MP/EFI/OC/Kexts/._AirportMtk7922-Sequoia.kext"
+    COPYFILE_DISABLE=1 cp -RX "$SEQ_KEXT" "$SEQ_DEST" || fail "copy sequoia kext failed"
+    rm -f "$MP/EFI/OC/Kexts/._AirportMtk7922-Sequoia.kext" 2>/dev/null || true
+fi
+
 # 4) 确保 config.plist 条目存在
 python3 -I "$PROJECT/tools/oc_add_kext.py" "$MP/EFI/OC/config.plist" >/dev/null || fail "oc_add_kext failed"
 
@@ -83,15 +100,64 @@ if [ "${MTK_DEPLOY_BT:-0}" = "1" ]; then
         python3 -I "$PROJECT/tools/oc_usb_disable_intel_bt.py" "$UTB" >/dev/null || fail "oc_usb_disable_intel_bt failed"
     fi
 fi
+
+# 4c) 可选：部署 AirportMtkBt 蓝牙套件（替代 SimpleMtkBt*；MTK_DEPLOY_BT=airport）
+if [ "${MTK_DEPLOY_BT:-0}" = "airport" ]; then
+    BT_DIR="$PROJECT/bluetooth/AirportMtkBt/build/Release"
+    for k in AirportMtkBtFw AirportMtkBtPatcher; do
+        [ -d "$BT_DIR/$k.kext" ] || fail "BT kext not built: $BT_DIR/$k.kext (run sh bluetooth/build_airportmtkbt.sh)"
+        COPYFILE_DISABLE=1 rm -rf "$MP/EFI/OC/Kexts/$k.kext" "$MP/EFI/OC/Kexts/._$k.kext"
+        COPYFILE_DISABLE=1 cp -RX "$BT_DIR/$k.kext" "$MP/EFI/OC/Kexts/" || fail "copy $k.kext failed"
+        rm -f "$MP/EFI/OC/Kexts/._$k.kext" 2>/dev/null || true
+    done
+    # 旧 SimpleMtkBt*/BlueToolFixup 仅从配置中移除条目（不加载）；kext 文件保留在 EFI 便于回退
+    python3 -I "$PROJECT/tools/oc_bt_airport_patch.py" "$MP/EFI/OC/config.plist" >/dev/null || fail "oc_bt_airport_patch failed"
+    for k in AirportMtkBtFw AirportMtkBtPatcher; do
+        A="$(shasum -a 256 "$BT_DIR/$k.kext/Contents/MacOS/$k" | awk '{print $1}')"
+        B="$(shasum -a 256 "$MP/EFI/OC/Kexts/$k.kext/Contents/MacOS/$k" | awk '{print $1}')"
+        [ "$A" = "$B" ] || fail "BT hash mismatch for $k ($A vs $B)"
+    done
+fi
+# 4d) 可选：管理 NVRAM boot-args（MTK_AWDL_BOOTARG=1 添加 -mtkawdl=1；=remove 移除；默认不动）
+if [ -n "${MTK_AWDL_BOOTARG:-}" ]; then
+    case "$MTK_AWDL_BOOTARG" in
+        1) python3 -I "$PROJECT/tools/oc_bootarg.py" "$MP/EFI/OC/config.plist" add -mtkawdl=1 >/dev/null || fail "oc_bootarg add failed" ;;
+        remove) python3 -I "$PROJECT/tools/oc_bootarg.py" "$MP/EFI/OC/config.plist" remove -mtkawdl=1 >/dev/null || fail "oc_bootarg remove failed" ;;
+        *) fail "invalid MTK_AWDL_BOOTARG=$MTK_AWDL_BOOTARG (use 1 or remove)" ;;
+    esac
+fi
+# 4e) 可选：AWDL 数据面自测 boot-arg（MTK_AWDL_FORCE_SYNC=1 添加 amtk_awdl_force_sync=1；=remove 移除；默认不动）
+if [ -n "${MTK_AWDL_FORCE_SYNC:-}" ]; then
+    case "$MTK_AWDL_FORCE_SYNC" in
+        1) python3 -I "$PROJECT/tools/oc_bootarg.py" "$MP/EFI/OC/config.plist" add amtk_awdl_force_sync=1 >/dev/null || fail "oc_bootarg force_sync add failed" ;;
+        remove) python3 -I "$PROJECT/tools/oc_bootarg.py" "$MP/EFI/OC/config.plist" remove amtk_awdl_force_sync=1 >/dev/null || fail "oc_bootarg force_sync remove failed" ;;
+        *) fail "invalid MTK_AWDL_FORCE_SYNC=$MTK_AWDL_FORCE_SYNC (use 1 or remove)" ;;
+    esac
+fi
+# 4f) 可选：AWDL 自测用 timing peer（MTK_AWDL_TESTPEER=1 添加 amtk_awdl_testpeer=1；=remove 移除；默认不动）
+if [ -n "${MTK_AWDL_TESTPEER:-}" ]; then
+    case "$MTK_AWDL_TESTPEER" in
+        1) python3 -I "$PROJECT/tools/oc_bootarg.py" "$MP/EFI/OC/config.plist" add amtk_awdl_testpeer=1 >/dev/null || fail "oc_bootarg testpeer add failed" ;;
+        remove) python3 -I "$PROJECT/tools/oc_bootarg.py" "$MP/EFI/OC/config.plist" remove amtk_awdl_testpeer=1 >/dev/null || fail "oc_bootarg testpeer remove failed" ;;
+        *) fail "invalid MTK_AWDL_TESTPEER=$MTK_AWDL_TESTPEER (use 1 or remove)" ;;
+    esac
+fi
 plutil -lint "$MP/EFI/OC/config.plist" >/dev/null || fail "config.plist lint failed"
 
-# 5) 校验哈希一致
-A="$(shasum -a 256 "$KEXT/Contents/MacOS/AirportMtk7922" | awk '{print $1}')"
-B="$(shasum -a 256 "$MP/EFI/OC/Kexts/AirportMtk7922.kext/Contents/MacOS/AirportMtk7922" | awk '{print $1}')"
+# 5) 校验哈希一致（必须非空且源/目标一致；防止空文件/构建失败被当成成功）
+A="$(shasum -a 256 "$KEXT/Contents/MacOS/AirportMtk7922" 2>/dev/null | awk '{print $1}')"
+B="$(shasum -a 256 "$MP/EFI/OC/Kexts/AirportMtk7922.kext/Contents/MacOS/AirportMtk7922" 2>/dev/null | awk '{print $1}')"
+[ -n "$A" ] && [ -n "$B" ] || fail "hash check failed: missing binary ($A vs $B)"
 [ "$A" = "$B" ] || fail "hash mismatch after copy ($A vs $B)"
+if [ -d "$SEQ_DEST" ]; then
+    C="$(shasum -a 256 "$SEQ_KEXT/Contents/MacOS/AirportMtk7922" 2>/dev/null | awk '{print $1}')"
+    D="$(shasum -a 256 "$SEQ_DEST/Contents/MacOS/AirportMtk7922" 2>/dev/null | awk '{print $1}')"
+    [ -n "$C" ] && [ -n "$D" ] || fail "sequoia kext executable missing ($C vs $D)"
+    [ "$C" = "$D" ] || fail "sequoia hash mismatch after copy ($C vs $D)"
+fi
 
 sync
 rm -f "$LOOP/DEPLOY-BLOCKED"
-log "OK: deployed kext ($A) to $MP/EFI/OC/Kexts"
+log "OK: deployed kext ($A${C:+, sequoia $C}) to $MP/EFI/OC/Kexts"
 echo "deploy_usb: OK -> $MP/EFI/OC/Kexts/AirportMtk7922.kext"
 exit 0

@@ -11,7 +11,7 @@ PROJECT="/Volumes/Data/driver-dev/wifi"
 LOOP="$PROJECT/.tmp/auto-loop"
 CLAUDE="/Users/tomheaven/.npm-global/bin/claude"
 SOFT_MAX_ROUNDS="${AUTOLOOP_MAX_ROUNDS_PER_BOOT:-30}"
-GLOBAL_MAX_RUNS="${AUTOLOOP_MAX_TOTAL_RUNS:-1000}"  # 2026-12-25: 300 上限后按用户要求续跑（硬件 CCMP offload/吞吐追平）
+GLOBAL_MAX_RUNS="${AUTOLOOP_MAX_TOTAL_RUNS:-0}"  # 2026-12-25: 按用户要求默认不设全局轮次上限（0=无限；如需上限设 AUTOLOOP_MAX_TOTAL_RUNS>0）
 IDLE_RETRY_SEC="${AUTOLOOP_IDLE_RETRY_SEC:-60}"
 COOLDOWN_SEC="${AUTOLOOP_COOLDOWN_SEC:-300}"
 ROUND_BUDGET="${AUTOLOOP_ROUND_BUDGET_USD:-30}"
@@ -124,7 +124,7 @@ while :; do
         continue
     fi
     RUNS="$(grep -c ' claude: finished' "$LOOP/state.log" 2>/dev/null)" || RUNS=0
-    if [ "${RUNS:-0}" -ge "$GLOBAL_MAX_RUNS" ]; then
+    if [ "${GLOBAL_MAX_RUNS:-0}" -gt 0 ] && [ "${RUNS:-0}" -ge "$GLOBAL_MAX_RUNS" ]; then
         touch "$LOOP/stop"
         log "global run cap ${GLOBAL_MAX_RUNS} reached ($RUNS); stop marker written"
         break

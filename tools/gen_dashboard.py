@@ -226,8 +226,13 @@ def latest_next_plan(md):
         lines = e["body"].splitlines()
         for i, ln in enumerate(lines):
             st = ln.strip()
-            if not (st.startswith("- ") and
-                    (st.startswith("- 下一轮") or st.startswith("- 下一步"))):
+            if not st.startswith("- "):
+                continue
+            rest0 = st[2:]
+            head = re.split(r"[：:]", rest0, 1)[0]
+            if not (rest0.startswith("下一轮") or rest0.startswith("下一步") or
+                    rest0.startswith("重启后验证清单") or rest0.startswith("后续计划") or
+                    re.search(r"(下一轮|下一步)", head)):
                 continue
             items = []
             rest = st[2:]
@@ -309,6 +314,122 @@ def load_bench_runs():
         })
     runs.sort(key=lambda x: (x["ts"] or "", x["mtime"]))
     return runs
+
+
+def load_parallel_benches():
+    """读取多流对比测速结果（bench-*-parallel.json，含 results:[{streams,iface,mbps}]）。"""
+    runs = []
+    for path in glob.glob(str(BENCH / "bench-*.json")):
+        try:
+            d = json.loads(read(path))
+        except Exception:
+            continue
+        if not isinstance(d, dict) or not isinstance(d.get("results"), list):
+            continue
+        by_stream = {}
+        for item in d["results"]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                streams = int(item.get("streams", 0))
+                mbps = float(item.get("mbps", 0))
+            except Exception:
+                continue
+            iface = str(item.get("iface", ""))
+            if streams <= 0 or mbps <= 0 or not iface:
+                continue
+            by_stream.setdefault(streams, {}).setdefault(iface, []).append(mbps)
+        if not by_stream:
+            continue
+        rows = []
+        for streams in sorted(by_stream):
+            items = by_stream[streams]
+            tgt = items.get("en3") or []
+            if not tgt:
+                continue
+            ref_name, ref_vals = None, []
+            for name in ("en0", "en2"):
+                if items.get(name):
+                    ref_name, ref_vals = name, items[name]
+                    break
+            if not ref_vals:
+                for name, vals in items.items():
+                    if name != "en3" and vals:
+                        ref_name, ref_vals = name, vals
+                        break
+            if not ref_vals:
+                continue
+            ref_mean = sum(ref_vals) / len(ref_vals)
+            tgt_mean = sum(tgt) / len(tgt)
+            rows.append({
+                "streams": streams, "ref": ref_name, "ref_mean": ref_mean,
+                "ref_n": len(ref_vals), "ref_min": min(ref_vals), "ref_max": max(ref_vals),
+                "tgt_mean": tgt_mean, "tgt_n": len(tgt), "tgt_min": min(tgt), "tgt_max": max(tgt),
+                "ratio": tgt_mean / ref_mean if ref_mean > 0 else None,
+            })
+        if rows:
+            runs.append({
+                "file": os.path.basename(path),
+                "mtime": os.path.getmtime(path),
+                "time": d.get("time", "") or d.get("ts", ""),
+                "url": d.get("url", ""),
+                "rows": rows,
+            })
+    runs.sort(key=lambda x: (x["time"] or "", x["mtime"]))
+    return runs
+
+
+def parallel_bench_html(runs):
+    """多流下载对比卡片：只展开最近 3 组，更早记录默认折叠。"""
+    if not runs:
+        return ""
+    ordered = list(reversed(runs))
+    recent, older = ordered[:3], ordered[3:]
+
+    def render_group(run, latest=False):
+        trs = []
+        for r in run["rows"]:
+            ratio = r.get("ratio")
+            ratio_txt = ("%.2f× (%.0f%%)" % (ratio, ratio * 100.0)) if ratio is not None else "—"
+            ref_txt = "%s %.2f MB/s（n=%d，%.2f–%.2f）" % (
+                esc(r["ref"]), r["ref_mean"], r["ref_n"], r["ref_min"], r["ref_max"])
+            tgt_txt = "en3 %.2f MB/s（n=%d，%.2f–%.2f）" % (
+                r["tgt_mean"], r["tgt_n"], r["tgt_min"], r["tgt_max"])
+            if ratio is not None:
+                if ratio >= 0.90:
+                    verdict = '<span class="pill good">接近有线</span>'
+                elif ratio >= 0.60:
+                    verdict = '<span class="pill warning">仍有差距</span>'
+                else:
+                    verdict = '<span class="pill critical">差距较大</span>'
+            else:
+                verdict = '<span class="pill muted">—</span>'
+            trs.append('<tr><td class="num">%d 流</td><td>%s</td><td>%s</td><td class="num">%s</td><td>%s</td></tr>'
+                       % (r["streams"], ref_txt, tgt_txt, esc(ratio_txt), verdict))
+        when = (run.get("time") or "").replace("T", " ")[5:16] or "—"
+        url = run.get("url") or "—"
+        badge = '<span class="pill good">最新</span>' if latest else ""
+        return (
+            '<div class="pgroup">'
+            '<div class="pgroup-head"><h3>%s</h3>%s</div>'
+            '<p class="sub">来源 <code>%s</code> · 下载源 <code>%s</code> · '
+            '每流 4s，en0（有线）与 en3（MTK Wi-Fi）交替测试；表中为均值与样本范围。</p>'
+            '<div class="table-scroll"><table class="tbl"><thead><tr>'
+            '<th>并发流</th><th>有线对照</th><th>Wi-Fi en3</th><th>en3 / 有线</th><th>结论</th>'
+            '</tr></thead><tbody>%s</tbody></table></div></div>'
+            % (esc(when), badge, esc(run["file"]), esc(url), "".join(trs)))
+
+    cards = [render_group(r, latest=(i == 0)) for i, r in enumerate(recent)]
+    fold = ""
+    if older:
+        fold = ('<details class="fold"><summary>更早的测速记录（%d 组，点击展开）</summary>%s</details>'
+                % (len(older), "".join(render_group(r) for r in older)))
+    return (
+        '<section class="card" id="parallelSpeed">'
+        '<div class="goal-head"><h2>速度对比测试结果 · 多流下载（Wi-Fi en3 vs 有线 en0）</h2>'
+        '<span class="pill muted">最近 3 组</span></div>'
+        '<p class="sub">仅展开最近 3 组，更早记录默认折叠。</p>%s%s</section>'
+        % ("".join(cards), fold))
 
 
 def bench_goal_html(runs, later_html=""):
@@ -751,6 +872,14 @@ h3{font-size:14px;margin:14px 0 6px;font-weight:640}
 .goal-card .hintbox{margin-top:12px}
 .goal-later{margin-top:12px;border-top:1px solid var(--grid);padding-top:10px;font-size:13px;color:var(--ink-2);line-height:1.55}
 .goal-later strong{color:var(--ink)}
+/* parallel speed groups */
+.pgroup{padding-top:12px;margin-top:12px}
+.pgroup + .pgroup{border-top:1px solid var(--grid)}
+.pgroup-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:2px}
+.pgroup-head h3{margin:0;font-size:14px;font-weight:640}
+details.fold{margin-top:14px;border-top:1px solid var(--grid);padding-top:10px}
+details.fold summary{cursor:pointer;color:var(--ink-2);font-size:13px;font-weight:600;user-select:none}
+details.fold[open] summary{margin-bottom:2px}
 /* stepper */
 .stepper{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;list-style:none;margin:0;padding:0}
 .step{border:1px solid var(--border);border-radius:12px;padding:11px 12px;background:var(--surface-2);display:flex;flex-direction:column;gap:6px;min-width:0}
@@ -1043,18 +1172,8 @@ def main():
     else:
         hero_block = '<section class="card hero">%s</section>' % hero_status
 
-    # ---------- main goal: download speed approaching Intel ----------
-    bench_runs = load_bench_runs()
-    later_stages = [s for s in stages if s["kind"] == "pending"]
-    later_html = ""
-    if later_stages:
-        later_items = []
-        for s in later_stages:
-            txt = re.sub(r"[*`]", "", s["acceptance"])[:180]
-            later_items.append("<strong>%s %s</strong> — %s" % (esc(s["id"]), esc(s["title"]), esc(txt)))
-        later_html = ('<div class="goal-later"><strong>后续目标（后置，优先级低于 P7 下载速率）：</strong>%s</div>'
-                      % "；".join(later_items))
-    goal_block = bench_goal_html(bench_runs, later_html)
+    # ---------- P7 已达成：下线 Intel 单流对比卡片，保留多流 Wi-Fi vs 有线测速 ----------
+    goal_block = parallel_bench_html(load_parallel_benches())
 
     # ---------- KPI tiles ----------
     pct = int(round(100.0 * done_n / total_n))

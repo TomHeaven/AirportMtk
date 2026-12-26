@@ -2973,8 +2973,33 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
         return;
     }
     wh = mtod(m, struct ieee80211_frame *);
+    if (!IEEE80211_IS_MULTICAST(wh->i_addr1) &&
+        !IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr)) {
+        XYLog("%s: frame for foreign addr1 %s (my %s), ignored\n",
+              __FUNCTION__, ether_sprintf((u_int8_t *)wh->i_addr1),
+              ether_sprintf(ic->ic_myaddr));
+        return;
+    }
+    /* Ignore stale DEAUTH from another BSS of the same ESS.  After a fast
+     * reboot the private MAC can still be cached on two mesh nodes; the
+     * non-current AP then sends a reason-34/2 DEAUTH while we are associated
+     * elsewhere.  net80211 only validates addr1, so that frame used to tear
+     * down the live link and WCL link state. */
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss != NULL &&
+        ic->ic_state >= IEEE80211_S_AUTH) {
+        const uint8_t *curbss = ic->ic_bss->ni_bssid;
+        if ((curbss[0] | curbss[1] | curbss[2] | curbss[3] |
+             curbss[4] | curbss[5]) != 0 &&
+            !IEEE80211_ADDR_EQ(wh->i_addr2, curbss)) {
+            XYLog("%s: ignore deauth from non-current BSSID %s (cur %s)\n",
+                  __FUNCTION__, ether_sprintf((u_int8_t *)wh->i_addr2),
+                  ether_sprintf((u_int8_t *)curbss));
+            ic->ic_stats.is_rx_mgtdiscard++;
+            return;
+        }
+    }
     frm = (const u_int8_t *)&wh[1];
-    
+
     reason = LE_READ_2(frm);
 
     XYLog("Deauth received, reason %d\n", reason);
@@ -3054,10 +3079,30 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
         return;
     }
     wh = mtod(m, struct ieee80211_frame *);
+    if (!IEEE80211_IS_MULTICAST(wh->i_addr1) &&
+        !IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr)) {
+        XYLog("%s: frame for foreign addr1 %s (my %s), ignored\n",
+              __FUNCTION__, ether_sprintf((u_int8_t *)wh->i_addr1),
+              ether_sprintf(ic->ic_myaddr));
+        return;
+    }
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss != NULL &&
+        ic->ic_state >= IEEE80211_S_AUTH) {
+        const uint8_t *curbss = ic->ic_bss->ni_bssid;
+        if ((curbss[0] | curbss[1] | curbss[2] | curbss[3] |
+             curbss[4] | curbss[5]) != 0 &&
+            !IEEE80211_ADDR_EQ(wh->i_addr2, curbss)) {
+            XYLog("%s: ignore disassoc from non-current BSSID %s (cur %s)\n",
+                  __FUNCTION__, ether_sprintf((u_int8_t *)wh->i_addr2),
+                  ether_sprintf((u_int8_t *)curbss));
+            ic->ic_stats.is_rx_mgtdiscard++;
+            return;
+        }
+    }
     frm = (const u_int8_t *)&wh[1];
-    
+
     reason = LE_READ_2(frm);
-    
+
     XYLog("Disassoc received, reason %d\n", reason);
 
     ic->ic_stats.is_rx_disassoc++;

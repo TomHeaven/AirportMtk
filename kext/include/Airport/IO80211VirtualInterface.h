@@ -1,3 +1,6 @@
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_15_2
+#include "macOS15/IO80211VirtualInterface.h"
+#else
 #ifndef IO80211VirtualInterface_h
 #define IO80211VirtualInterface_h
 
@@ -253,3 +256,5 @@ public:
 
 
 #endif /* IO80211VirtualInterface_h */
+
+#endif

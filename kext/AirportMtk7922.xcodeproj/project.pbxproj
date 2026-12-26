@@ -21,6 +21,9 @@
 /* End PBXAggregateTarget section */
 
 /* Begin PBXBuildFile section */
+		AB0000000000000000000011 /* MtkAwdlInterface.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000000001 /* MtkAwdlInterface.cpp */; };
+		AB0000000000000000000012 /* MtkLLWInterface.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000000002 /* MtkLLWInterface.cpp */; };
+		AB0000000000000000000013 /* MtkAwdlNeighbors.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000000003 /* MtkAwdlNeighbors.cpp */; };
 		AA0000000000000000000001 /* MtkMwx.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000002 /* MtkMwx.cpp */; };
 		AA0000000000000000000010 /* WCL.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000011 /* WCL.cpp */; };
 		024A07B023FCBC3C009FBA6C /* itlwm.hpp in Headers */ = {isa = PBXBuildFile; fileRef = 024A07AF23FCBC3C009FBA6C /* itlwm.hpp */; };
@@ -1062,6 +1065,9 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		AB0000000000000000000001 /* MtkAwdlInterface.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = awdl/MtkAwdlInterface.cpp; sourceTree = "<group>"; };
+		AB0000000000000000000002 /* MtkLLWInterface.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = awdl/MtkLLWInterface.cpp; sourceTree = "<group>"; };
+		AB0000000000000000000003 /* MtkAwdlNeighbors.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = awdl/MtkAwdlNeighbors.cpp; sourceTree = "<group>"; };
 		AA0000000000000000000002 /* MtkMwx.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = hal_mwx/MtkMwx.cpp; sourceTree = "<group>"; };
 		AA0000000000000000000011 /* WCL.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = "WCL/WCL.cpp"; sourceTree = "<group>"; };
 		AA0000000000000000000012 /* WCL.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = "WCL/WCL.hpp"; sourceTree = "<group>"; };
@@ -1621,6 +1627,9 @@
 				AA0000000000000000000002 /* MtkMwx.cpp */,
 				AA0000000000000000000011 /* WCL.cpp */,
 				AA0000000000000000000012 /* WCL.hpp */,
+				AB0000000000000000000001 /* MtkAwdlInterface.cpp */,
+				AB0000000000000000000002 /* MtkLLWInterface.cpp */,
+				AB0000000000000000000003 /* MtkAwdlNeighbors.cpp */,
 			);
 			path = AirportMtk7922;
 			sourceTree = "<group>";
@@ -3176,6 +3185,9 @@
 				F8D94CED2B9ABFE20081A3C4 /* MtkPCIEDeviceWrapper.cpp in Sources */,
 				AA0000000000000000000001 /* MtkMwx.cpp in Sources */,
 				AA0000000000000000000010 /* WCL.cpp in Sources */,
+				AB0000000000000000000011 /* MtkAwdlInterface.cpp in Sources */,
+				AB0000000000000000000012 /* MtkLLWInterface.cpp in Sources */,
+				AB0000000000000000000013 /* MtkAwdlNeighbors.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

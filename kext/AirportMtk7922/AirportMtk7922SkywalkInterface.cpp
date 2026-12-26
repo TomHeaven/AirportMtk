@@ -1027,6 +1027,13 @@ setSCAN_REQ(struct apple80211_scan_data *sd)
         return 22;
     if (ic->ic_state <= IEEE80211_S_INIT)
         return 22;
+#ifdef AIRPORT_WCL
+    /* A WCL scan owns scanSource (20s timeout / SCAN_DONE completion).
+     * Letting a legacy IO80211 scan request overwrite that timer would
+     * complete the WCL scan early as a timeout. */
+    if (scanPending)
+        return kIOReturnBusy;
+#endif
     {
         /* P8: pass the requested channel subset (e.g. locationd asks for
          * 2.4GHz {1,6,11}) to the HAL so the associated bgscan only visits
@@ -1172,4 +1179,30 @@ IOReturn AirportMtk7922SkywalkInterface::setMacAddress(mloAddrArray &addresses)
     return instance->setHardwareAddress(&addresses, IEEE80211_ADDR_LEN);
 }
 #endif
+#endif
+
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+IOReturn AirportMtk7922SkywalkInterface::getAWDL_RSDB_CAPS(apple80211_rsdb_capability *cap)
+{
+    if (!cap)
+        return kIOReturnBadArgument;
+    memset(cap, 0, sizeof(*cap));
+    cap->version = 1;
+    cap->cores = 1;
+    cap->rsdb = 0;
+    cap->flags = 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn AirportMtk7922SkywalkInterface::setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (instance && data->role == APPLE80211_VIF_AWDL) {
+        ether_addr address = {};
+        memcpy(address.octet, data->mac, sizeof(address.octet));
+        return instance->registerAwdlInterface(address);
+    }
+    return kIOReturnUnsupported;
+}
 #endif

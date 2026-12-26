@@ -7,6 +7,15 @@
 //
 
 #include "AirportMtk7922V2.hpp"
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+#define AirportItlwm AirportMtk7922
+#include "awdl/MtkAwdlInterface.hpp"
+#undef AirportItlwm
+#include <HAL/MtkAwdlDiagnostics.hpp>
+unsigned int mtk_awdl_diagnostics_armed;
+bool mtkAwdlTahoeAbiMatches();
+extern "C" void mtkAwdlAbiDiag(IOService *target);
+#endif
 #include <mach/mach_time.h>
 #include <sys/_netstat.h>
 #include <crypto/sha1.h>
@@ -51,6 +60,21 @@ void AirportMtk7922::releaseAll()
     OSSafeReleaseNULL(driverSnapshotsPipe);
 #ifndef AIRPORT_WCL
     OSSafeReleaseNULL(driverFaultReporter);
+#endif
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    if (awdlRxTimer) {
+        awdlRxTimer->cancelTimeout();
+        awdlRxTimer->disable();
+        if (gMtkWorkloop)
+            gMtkWorkloop->removeEventSource(awdlRxTimer);
+        awdlRxTimer->release();
+        awdlRxTimer = nullptr;
+    }
+    if (awdlRegistrationLock) {
+        IOLockFree(awdlRegistrationLock);
+        awdlRegistrationLock = nullptr;
+    }
+    fAwdlIf = nullptr;
 #endif
     if (fHalService) {
         fHalService->release();
@@ -185,18 +209,6 @@ void AirportMtk7922::fakeScanDone(OSObject *owner, IOTimerEventSource *sender)
 {
     UInt32 msg = 0;
     AirportMtk7922 *that = (AirportMtk7922 *)owner;
-#ifdef AIRPORT_WCL
-    if (that->pmPowerState != kPowerStateOn || that->fNetIf == NULL ||
-        that->fHalService == NULL)
-        return;
-    {
-        MtkMwx *mx = OSDynamicCast(MtkMwx, that->fHalService);
-        if (mx != NULL && !mx->scanMsgAllowed())
-            return;
-    }
-    static_cast<AirportMtk7922SkywalkInterface *>(that->fNetIf)->completeWCLScan();
-    return;
-#endif
     /* P5 sleep/wake: never post IO80211 messages while the controller is
      * powered down or still in a power transition.  A stale scan timer that
      * fires after wake (before the interface is re-enabled) trapped inside
@@ -222,6 +234,19 @@ void AirportMtk7922::fakeScanDone(OSObject *owner, IOTimerEventSource *sender)
             sender->setTimeoutMS(100);
         return;
     }
+#ifdef AIRPORT_WCL
+    /* WCL-driven scans complete via their own ScanDone message.  Legacy
+     * setSCAN_REQ() P2P/locationd scans still need the classic
+     * APPLE80211_M_SCAN_DONE notification; previously this branch returned
+     * after completeWCLScan() (a no-op when no WCL scan is pending), so
+     * IO80211 ScanManager waited for its 14-20s timeout and kept the radio
+     * in scan state, delaying association/DHCP during AirDrop browsing. */
+    if (static_cast<AirportMtk7922SkywalkInterface *>(that->fNetIf)->wclScanPending()) {
+        that->fScanDoneWait = 0;
+        static_cast<AirportMtk7922SkywalkInterface *>(that->fNetIf)->completeWCLScan();
+        return;
+    }
+#endif
     that->fScanDonePosts++;
     {
         char dg[80];
@@ -239,6 +264,12 @@ bool AirportMtk7922::init(OSDictionary *properties)
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
     bool ret = super::init(properties);
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    awdlRegistrationLock = ret ? IOLockAlloc() : nullptr;
+    awdlStopping = false;
+    fAwdlIf = nullptr;
+    fAwdlEnabled = false;
+#endif
     awdlSyncEnable = true;
     power_state = 0;
     fGuardLinkDown = false;
@@ -602,6 +633,54 @@ bool AirportMtk7922::start(IOService *provider)
     if (bsdInterface)
         bsdInterface->registerService();
 #endif
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    mtkAwdlAbiDiag(this);
+    {
+        /* Diagnostic: opt-in test timing peer (amtk_awdl_testpeer=1) so the
+         * host NDP layer programs a kernel neighbor for a known MAC and
+         * userspace can drive unicast AWDL data TX for HAL validation. */
+        int testPeer = 0;
+        if (PE_parse_boot_argn("amtk_awdl_testpeer", &testPeer, sizeof(testPeer)) && testPeer) {
+            const uint8_t tp[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+            memcpy(awdlTestPeer.address, tp, sizeof(tp));
+            snprintf(awdlTestPeer.hostname, sizeof(awdlTestPeer.hostname), "testpeer");
+            setProperty("MtkAwdlTestPeer", "02:11:22:33:44:55");
+        }
+    }
+    {
+        int no_awdl = 0;
+        if (PE_parse_boot_argn("-mtknoawdl", &no_awdl, sizeof(no_awdl))) {
+            setProperty("MtkAwdlAutoArmed", false);
+            setProperty("MtkAwdlDisableReason", "boot-arg");
+        } else if (!mtkAwdlTahoeAbiMatches()) {
+            setProperty("MtkAwdlAutoArmed", false);
+            setProperty("MtkAwdlDisableReason", "abi-mismatch");
+        } else if (!fHalService || !fHalService->awdlEngineReady()) {
+            setProperty("MtkAwdlAutoArmed", false);
+            setProperty("MtkAwdlDisableReason", "hal-stub");
+        } else if (awdlRegistrationLock) {
+            IOLockLock(awdlRegistrationLock);
+            if (!awdlStopping) {
+                __atomic_store_n(&mtk_awdl_diagnostics_armed, 1, __ATOMIC_RELEASE);
+                setProperty("MtkAwdlProbeArmed", true);
+                setProperty("MtkAwdlAutoArmed", true);
+                setProperty("MtkAwdlChipMode", isMT7922() ? "mt7922" : "mt7921");
+                IOLog("MTK AWDL: auto-armed AWDL for %s\n", isMT7922() ? "MT7922" : "MT7921");
+            }
+            IOLockUnlock(awdlRegistrationLock);
+            if (!awdlStopping && awdlRxTimer == nullptr && gMtkWorkloop && fHalService) {
+                awdlRxTimer = IOTimerEventSource::timerEventSource(this, &AirportMtk7922::awdlRxService);
+                if (awdlRxTimer && gMtkWorkloop->addEventSource(awdlRxTimer) == kIOReturnSuccess) {
+                    awdlRxTimer->setTimeoutMS(2);
+                    setProperty("MtkAwdlRxTimer", true);
+                } else {
+                    OSSafeReleaseNULL(awdlRxTimer);
+                    setProperty("MtkAwdlRxTimer", false);
+                }
+            }
+        }
+    }
+#endif
     registerService();
     return true;
 }
@@ -610,9 +689,32 @@ void AirportMtk7922::stop(IOService *provider)
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);XYLog("%s\n", __PRETTY_FUNCTION__);
     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
-    super::stop(provider);
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    if (awdlRegistrationLock) {
+        IOLockLock(awdlRegistrationLock);
+        awdlStopping = true;
+        __atomic_store_n(&mtk_awdl_diagnostics_armed, 0, __ATOMIC_RELEASE);
+        IO80211VirtualInterface *interface = fAwdlIf;
+        fAwdlIf = nullptr;
+        IOLockUnlock(awdlRegistrationLock);
+        if (awdlRxTimer) {
+            awdlRxTimer->cancelTimeout();
+            awdlRxTimer->disable();
+            if (gMtkWorkloop)
+                gMtkWorkloop->removeEventSource(awdlRxTimer);
+            awdlRxTimer->release();
+            awdlRxTimer = nullptr;
+        }
+        if (interface) {
+            static_cast<MtkAWDLInterface *>(interface)->stopLLW();
+            detachVirtualInterface(interface, true);
+            interface->release();
+        }
+    }
+#endif
     if (bsdInterface != NULL)
         disableAdapter(bsdInterface);
+    super::stop(provider);
     setLinkStatus(kIONetworkLinkValid);
     fHalService->detach(pciNub);
     ether_ifdetach(ifp);
@@ -712,7 +814,14 @@ bool AirportMtk7922::configureInterface(IONetworkInterface *netif)
     ether_ifattach(ifp, OSDynamicCast(IOEthernetInterface, netif));
     fpNetStats->collisions = 0;
 #ifdef __PRIVATE_SPI__
+#ifdef AIRPORT_WCL
+    if (netif->configureOutputPullModel(fHalService->getDriverInfo()->getTxQueueSize(),
+        kIONetworkWorkLoopSynchronous, 0,
+        IOEthernetInterface::kOutputPacketSchedulingModelNormal, 0) != kIOReturnSuccess)
+        return false;
+#else
     netif->configureOutputPullModel(fHalService->getDriverInfo()->getTxQueueSize(), 0, 0, IOEthernetInterface::kOutputPacketSchedulingModelNormal, 0);
+#endif
 #endif
     
     return true;
@@ -1024,10 +1133,248 @@ IOReturn AirportMtk7922::setHardwareAddress(const void *addrP, UInt32 addrBytes)
     if (fHalService->get80211Controller()->ic_state > IEEE80211_S_INIT) {
 #endif
         fHalService->disable(bsdInterface);
+#ifdef AIRPORT_WCL
+        IOReturn ret = fHalService->enable(bsdInterface);
+        if (ret != kIOReturnSuccess) {
+            ic->ic_wcl_mac_reconfig = false;
+            fHalService->disable(bsdInterface);
+            return ret;
+        }
+#else
         fHalService->enable(bsdInterface);
+#endif
     }
     return kIOReturnSuccess;
 }
+
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+IOReturn AirportMtk7922::transmitAwdlAnnouncement(const uint8_t *bytes, size_t length,
+                                                  MtkAwdl::TxKind kind, uint8_t channel, bool doorbell)
+{
+    if (!fHalService)
+        return kIOReturnNotReady;
+    return fHalService->transmitAwdlAnnouncement(bytes, length, kind, channel, doorbell);
+}
+
+void AirportMtk7922::flushAwdlData()
+{
+    if (fHalService)
+        fHalService->flushAwdlData();
+}
+
+IOReturn AirportMtk7922::setAwdlMacAddress(const uint8_t *mac, bool enable)
+{
+    if (!fHalService)
+        return kIOReturnNotReady;
+    return fHalService->setAwdlMacAddress(mac, enable);
+}
+
+uint8_t AirportMtk7922::getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windowChannel)
+{
+    allowed = false;
+    return fHalService ? fHalService->getAwdlChannel(allowed, visitHome, windowChannel) : 0;
+}
+
+void AirportMtk7922::serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *intent)
+{
+    if (fHalService)
+        fHalService->serviceAwdlSlots(slots, intent);
+}
+
+bool AirportMtk7922::readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &counts)
+{
+    return fHalService && fHalService->readAwdlAnnouncementCompletions(counts);
+}
+
+int AirportMtk7922::awdlRxServiceWork()
+{
+    if (!fHalService || awdlStopping)
+        return 0;
+    return fHalService->serviceAwdlRx();
+}
+
+// Called from the RX watchdog thread right after an AWDL frame is queued.
+// Deliver immediately on the shared IO80211 workloop instead of waiting for
+// the 2 ms fallback timer: AWDL window tracking needs sub-millisecond RX
+// timestamps, and a 2 ms polling lag shifted every transmitted MIF far
+// outside the peer's availability window.
+void mtkAwdlRxKick(IOEthernetController *owner)
+{
+    if (!owner || !gMtkWorkloop)
+        return;
+    gMtkWorkloop->runAction([](OSObject *obj, void *, void *, void *, void *) -> IOReturn {
+        auto *self = OSDynamicCast(AirportMtk7922, obj);
+        if (self)
+            (void)self->awdlRxServiceWork();
+        return kIOReturnSuccess;
+    }, owner, nullptr, nullptr, nullptr, nullptr);
+}
+
+void AirportMtk7922::observeAwdlAction(mbuf_t packet, uint32_t channel, int32_t rssi)
+{
+    if (!awdlRegistrationLock || !IOLockTryLock(awdlRegistrationLock))
+        return;
+    if (!awdlStopping && fAwdlIf && !fAwdlIf->isInactive())
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeAction(this, packet, channel, rssi);
+    IOLockUnlock(awdlRegistrationLock);
+}
+
+void AirportMtk7922::observeAwdlData(mbuf_t packet, uint32_t channel, bool batch, uint64_t rxTimeUS)
+{
+    if (!gMtkWorkloop || !gMtkWorkloop->inGate() || !awdlRegistrationLock ||
+        !IOLockTryLock(awdlRegistrationLock))
+        return;
+    if (!awdlStopping && fAwdlIf && !fAwdlIf->isInactive())
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->observeData(packet, channel, batch, rxTimeUS);
+    IOLockUnlock(awdlRegistrationLock);
+}
+
+void AirportMtk7922::flushAwdlRx()
+{
+    if (!gMtkWorkloop || !gMtkWorkloop->inGate() || !awdlRegistrationLock ||
+        !IOLockTryLock(awdlRegistrationLock))
+        return;
+    if (!awdlStopping && fAwdlIf && !fAwdlIf->isInactive())
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->flushRxBatch();
+    IOLockUnlock(awdlRegistrationLock);
+}
+
+void AirportMtk7922::awdlChannelChanged()
+{
+    if (!awdlRegistrationLock || !IOLockTryLock(awdlRegistrationLock))
+        return;
+    if (!awdlStopping && fAwdlIf && !fAwdlIf->isInactive())
+        static_cast<MtkAWDLInterface *>(fAwdlIf)->radioChanged(this);
+    IOLockUnlock(awdlRegistrationLock);
+}
+
+void AirportMtk7922::awdlTxCompleted()
+{
+    if (!gMtkWorkloop || !gMtkWorkloop->inGate() || !awdlRegistrationLock)
+        return;
+    MtkAWDLInterface *awdl = nullptr;
+    if (IOLockTryLock(awdlRegistrationLock)) {
+        if (!awdlStopping && fAwdlIf && !fAwdlIf->isInactive()) {
+            awdl = static_cast<MtkAWDLInterface *>(fAwdlIf);
+            awdl->retain();
+        }
+        IOLockUnlock(awdlRegistrationLock);
+    }
+    if (awdl) {
+        awdl->onTxCompleted(this);
+        awdl->release();
+    }
+}
+
+void mtkAwdlObserveAction(IOEthernetController *owner, mbuf_t packet, uint32_t channel, int32_t rssi)
+{
+    if (auto *controller = OSDynamicCast(AirportMtk7922, owner))
+        controller->observeAwdlAction(packet, channel, rssi);
+}
+
+void mtkAwdlObserveData(IOEthernetController *owner, mbuf_t packet, uint32_t channel, bool batch, uint64_t rxTimeUS)
+{
+    if (auto *controller = OSDynamicCast(AirportMtk7922, owner))
+        controller->observeAwdlData(packet, channel, batch, rxTimeUS);
+}
+
+void mtkAwdlFlushRx(IOEthernetController *owner)
+{
+    if (auto *controller = OSDynamicCast(AirportMtk7922, owner))
+        controller->flushAwdlRx();
+}
+
+void mtkAwdlChannelChanged(IOEthernetController *owner)
+{
+    if (auto *controller = OSDynamicCast(AirportMtk7922, owner))
+        controller->awdlChannelChanged();
+}
+
+void mtkAwdlTxCompleted(IOEthernetController *owner)
+{
+    if (auto *controller = OSDynamicCast(AirportMtk7922, owner))
+        controller->awdlTxCompleted();
+}
+
+bool AirportMtk7922::isMT7922()
+{
+    return fHalService && fHalService->isMT7922();
+}
+
+void AirportMtk7922::awdlRxService(OSObject *owner, IOTimerEventSource *sender)
+{
+    auto *self = OSDynamicCast(AirportMtk7922, owner);
+    if (!self || self->awdlStopping || !self->fHalService)
+        return;
+    const int work = self->fHalService->serviceAwdlRx();
+    if (sender && self->awdlRxTimer && !self->awdlStopping)
+        sender->setTimeoutMS(work >= 64 ? 1 : 2);
+}
+
+SInt32 AirportMtk7922::enableVirtualInterface(IO80211VirtualInterface *vif)
+{
+    XYLog("%s: vif=%p\n", __FUNCTION__, vif);
+    if (vif == fAwdlIf)
+        fAwdlEnabled = true;
+    return super::enableVirtualInterface(vif);
+}
+
+SInt32 AirportMtk7922::disableVirtualInterface(IO80211VirtualInterface *vif)
+{
+    XYLog("%s: vif=%p\n", __FUNCTION__, vif);
+    if (vif == fAwdlIf)
+        fAwdlEnabled = false;
+    return super::disableVirtualInterface(vif);
+}
+
+IO80211VirtualInterface *AirportMtk7922::createVirtualInterface(ether_addr *address, UInt role)
+{
+    if (mtk_awdl_diagnostics_enabled() && role == APPLE80211_VIF_AWDL && address) {
+        setProperty("MtkAwdlProbeFactoryRequested", true);
+        setProperty("MtkAwdlStage", "allocating-interface");
+        auto *interface = new MtkAWDLInterface;
+        if (!interface)
+            return nullptr;
+        setProperty("MtkAwdlStage", "initializing-interface");
+        const auto *ic = fHalService ? fHalService->get80211Controller() : nullptr;
+        if (ic && interface->prepareConfiguration(*ic, awdlTestPeer) &&
+            interface->init(this, address, role, "awdl"))
+            return interface;
+        interface->release();
+    }
+    return nullptr;
+}
+
+IOReturn AirportMtk7922::registerAwdlInterface(const ether_addr &requestedAddress)
+{
+    if (!mtk_awdl_diagnostics_enabled() || !awdlRegistrationLock)
+        return kIOReturnNotReady;
+    if (!IOLockTryLock(awdlRegistrationLock))
+        return kIOReturnBusy;
+    IOReturn result = kIOReturnNotReady;
+    if (fAwdlIf) {
+        result = kIOReturnSuccess;
+    } else {
+        ether_addr address = requestedAddress;
+        setProperty("MtkAwdlStage", "attaching-interface");
+        IO80211VirtualInterface *interface = nullptr;
+        result = kIOReturnError;
+        if (attachVirtualInterface(&interface, &address, APPLE80211_VIF_AWDL, false) && interface) {
+            result = static_cast<MtkAWDLInterface *>(interface)->initializeNetwork(this, gMtkWorkloop, address);
+            if (result == kIOReturnSuccess)
+                fAwdlIf = interface;
+            else {
+                interface->detach(this);
+                interface->release();
+            }
+        }
+    }
+    setProperty("MtkAwdlCreateResult", static_cast<UInt32>(result), 32);
+    IOLog("MTK AWDL: create result 0x%x\n", static_cast<UInt32>(result));
+    IOLockUnlock(awdlRegistrationLock);
+    return result;
+}
+#endif
 
 UInt32 AirportMtk7922::getFeatures() const
 {
@@ -1135,6 +1482,13 @@ getCARD_CAPABILITIES(OSObject *object,
                            0x80
                            );
     *(uint16_t *)&cd->capabilities[8] = 0x201;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    if (mtk_awdl_diagnostics_enabled()) {
+        cd->capabilities[4] |= (1 << 0);
+        cd->capabilities[9] |= (1 << 0);
+        setProperty("MtkAwdlProbeArmedCapsRead", true);
+    }
+#endif
 //
 //    cd->capabilities[2] |= 0x10;
 //    cd->capabilities[5] |= 0x1;
@@ -1261,13 +1615,16 @@ setPOWER(OSObject *object,
     if (pd->num_radios > 0) {
         bool isRunning = (fHalService->get80211Controller()->ic_ac.ac_if.if_flags & (IFF_UP | IFF_RUNNING)) != 0;
         if (pd->power_state[0] == 0) {
-            changePowerStateToPriv(1);
+#ifdef AIRPORT_WCL
+            fHalService->get80211Controller()->ic_wcl_mac_reconfig = false;
+#endif
+            changePowerStateToPriv(kPowerStateOff);
             if (isRunning) {
                 net80211_ifstats(fHalService->get80211Controller());
                 disableAdapter(bsdInterface);
             }
         } else {
-            changePowerStateToPriv(2);
+            changePowerStateToPriv(kPowerStateOn);
             if (!isRunning)
                 enableAdapter(bsdInterface);
         }
@@ -1317,6 +1674,13 @@ IOReturn AirportMtk7922::enableAdapter(IONetworkInterface *netif)
         rxPollTimer->setTimeoutMS(1);
         rxPollTimer->enable();
     }
+    /* disableAdapter() disables scanSource; re-enable it on power-on/wake.
+     * Without this, WCL scans arm scanSource's 20s/0ms timeout on a disabled
+     * timer, so ScanDone never fires and airportd retries SCAN_REQ in a tight
+     * busy loop for tens of seconds after a Wi-Fi power toggle/wake
+     * (observed 10:43-10:45: NS 1>1 churn + scanErr=30 until autojoin). */
+    if (scanSource)
+        scanSource->enable();
     return kIOReturnSuccess;
 }
 

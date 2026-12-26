@@ -197,9 +197,17 @@ def main():
     elif kext_loaded and not has_airport_inst:
         verdict = "FAIL(PARTIAL)"
         detail = "kext 已加载但 IORegistry 没有 AirportMtk7922 实例（Bridge 未 attach 成功）"
-    elif kext_loaded and not (has_mtk_port and len(wifi_ports) >= 2):
+    elif kext_loaded and has_airport_inst and has_mtk_port:
+        # 2026-12-25: macOS 15 环境无 Intel 网卡驱动（AirportItlwm 已按 MaxKernel 屏蔽），
+        # 只有一个 Wi-Fi 端口属正常；kext 已加载且 AirportMtk7922 实例存在即认为成功。
+        verdict = "PASS"
+        detail = "kext 已加载且 AirportMtk7922 存在（Wi-Fi 硬件端口 %d 个；单端口环境正常）" % len(wifi_ports)
+    elif kext_loaded and not has_airport_inst:
         verdict = "FAIL(PARTIAL)"
-        detail = "kext 已加载且 AirportMtk7922 存在，但未同时看到两个 Wi-Fi 硬件端口（%d 个）" % len(wifi_ports)
+        detail = "kext 已加载但 IORegistry 没有 AirportMtk7922 实例（Bridge 未 attach 成功）"
+    elif kext_loaded and not has_mtk_port:
+        verdict = "FAIL(PARTIAL)"
+        detail = "kext 已加载且 AirportMtk7922 存在，但未看到 Wi-Fi 硬件端口（%d 个）" % len(wifi_ports)
     elif kext_loaded and not itl_loaded:
         verdict = "FAIL(INTEL-DOWN)"
         detail = "MT7922 已加载，但 Intel AirportItlwm 未加载"

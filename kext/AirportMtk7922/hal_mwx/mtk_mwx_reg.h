@@ -427,13 +427,17 @@ struct mtk_mwx_desc {
 #define MT_TXD2_FRAME_TYPE(x)           (((x) << 4) & 0x00000030)
 #define MT_TXD2_SUB_TYPE(x)             ((x) & 0x0000000f)
 #define MT_TXD3_BA_DISABLE              (1U << 28)
+#define MT_TXD3_SN_VALID                (1U << 31)
+#define MT_TXD3_SEQ                     0x0fff0000
 #define MT_TXD3_NO_ACK                  (1U << 0)
+#define MT_TXD3_REM_TX_COUNT_MASK       0x0000f800
 #define MT_TXD3_REM_TX_COUNT_SHIFT      11
 #define MT_TXD3_PROTECT_FRAME           (1U << 1)
 #define MT_TXD5_TX_STATUS_HOST          (1U << 10)
 #define MT_TXD5_ADD_BA                  (1U << 14)
 #define MT_TXD5_PID                     0x000000ff
 #define MT_TXD6_FIXED_BW                (1U << 2)
+#define MT_TXD6_LDPC                    (1U << 11)
 #define MT_TXD6_TX_RATE_MASK            0x3fff0000
 #define MT_TXD6_TX_RATE_SHIFT           16
 #define MT_TXD7_TYPE(x)                 (((x) << 20) & 0x00300000)
@@ -467,9 +471,12 @@ struct mtk_sta_rec_sec_key {
 #define MT_TX_RATE_MODE_MASK            0x000003c0
 #define MT_TX_RATE_MODE_SHIFT           6
 #define MT_TX_RATE_IDX_MASK             0x0000003f
+#define MT_TX_RATE_NSS_SHIFT            10
 #define MT_PHY_TYPE_CCK                 0
 #define MT_PHY_TYPE_OFDM                1
 #define MT_PHY_TYPE_HT                  2
+#define MT_PHY_TYPE_VHT                 4
+#define HW_BSSID_1                      1
 
 /* channel switch / bandwidth / reason */
 #define CMD_CBW_20MHZ                   0

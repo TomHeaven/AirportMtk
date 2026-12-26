@@ -15,3 +15,4 @@ kext/include/FwBinary.cpp
 
 bluetooth/SimpleMtkBtFw/build/
 bluetooth/SimpleMtkBtFw/MacKernelSDK
+bluetooth/AirportMtkBt/build/

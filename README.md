@@ -8,7 +8,7 @@ MediaTek MT7922 / 同族 Connac2 网卡的原生 macOS Wi‑Fi 驱动（kext）�
 
 | 芯片 | PCI ID（IOPCIMatch） | 状态 |
 |---|---|---|
-| **MediaTek MT7922** | `14c3:0616`、`14c3:7922` | ✅ 真机验证（Sonoma 14.8.5，x86_64），2x2 802.11ac VHT80（160MHz 已实现，待 160MHz AP 验收） |
+| **MediaTek MT7922** | `14c3:0616`、`14c3:7922` | ✅ 真机验证（Sonoma 14.8.5 + macOS 15.7.5，x86_64；AWDL/AirDrop 在 macOS 15 验证），2x2 802.11ac VHT80（160MHz 已实现，待 160MHz AP 验收） |
 | MediaTek MT7961 / MT7921 | `14c3:7961`、`14c3:0608` | ⚙️ 代码/固件就绪（MT7921+MT7920 固件已内嵌、芯片门控已实现），待真机验证 |
 | MediaTek MT7920 | `14c3:7920` | ⚙️ 代码/固件就绪（MT7920 固件已内嵌），待真机验证 |
 | MediaTek MT7902 | `14c3:7902` | ⚙️ 代码/固件就绪（MT7902 固件 + 专用 DMA 布局 `MwxDmaLayout.h`），待真机验证 |
@@ -25,6 +25,8 @@ MediaTek MT7922 / 同族 Connac2 网卡的原生 macOS Wi‑Fi 驱动（kext）�
 - 电源 off/on 重连、系统睡眠/唤醒恢复（人工验证）、漫游/固定 BSSID（`MTBP` 标记）、CoreWLAN 扫描
 - 吞吐与同网 Intel 网卡持平（2026‑12‑25 多次交替基准：en3 中位 46–49 MB/s，ratio 0.93–1.03；单次峰值 ~51 MB/s）
 - macOS 15.2+/26（WCL / AirPort 私有接口）桥接与头文件已具备，三目标（sonoma/sequoia/tahoe）均可构建
+- **AirDrop / AWDL**（macOS 15.7.5 真机验证）：iPhone 13（iOS 18.7.2）双向传输、未打开 Finder AirDrop 也可发现本机；真实事件唤醒 AWDL、空闲自动回归 idle
+- **快速重连**：冷 boot 首连 `join.channelSpec` 单信道 fast-scan（0.176s）、rejoin fast-scan 0.27s、missing-M1 早发重试、power wake 全量 `hwReinitFull`；真机 boot→PORT1 低至 ~10s（视 AP stale 1–2 轮 10–32s）
 
 ## 仓库结构
 
@@ -95,6 +97,7 @@ sh tools/auto_loop.sh                 # 可选：自动闭环开发循环（需�
 - [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) — 验收总结与实测结果
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — 性能优化记录、§5.14 硬件 CCMP 打通、诊断方法
 - [docs/LATENCY-FIX.md](docs/LATENCY-FIX.md) — 3ms 延迟根因与修复
+- [docs/P9-SUMMARY.md](docs/P9-SUMMARY.md) — P9（AirDrop / AWDL / 重连稳定性）阶段总结
 - [docs/P9-COMPATIBILITY-PLAN.md](docs/P9-COMPATIBILITY-PLAN.md) — 同族芯片 / macOS 15·26 / 蓝牙兼容方案
 - [docs/TODO.md](docs/TODO.md) — 待办与阻塞项
 - [docs/P6-ASSESSMENT.md](docs/P6-ASSESSMENT.md)、[docs/P7-SPEED-OPTIMIZATION.md](docs/P7-SPEED-OPTIMIZATION.md)

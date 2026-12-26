@@ -10,6 +10,10 @@
 
 #include <sys/_if_ether.h>
 #include <net80211/ieee80211_var.h>
+#ifdef AIRPORT_WCL
+#include <IOKit/IOCommandGate.h>
+extern IOCommandGate *gMtkCommandGate;
+#endif
 
 #define super IOEthernetInterface
 OSDefineMetaClassAndStructors(AirportMtk7922EthernetInterface, IOEthernetInterface);
@@ -24,11 +28,29 @@ initWithSkywalkInterfaceAndProvider(IONetworkController *controller, IO80211Skyw
     return ret;
 }
 
+#ifdef AIRPORT_WCL
+IOReturn AirportMtk7922EthernetInterface::prepareBSDGated(OSObject *, void *arg0, void *, void *, void *)
+{
+    auto self = static_cast<AirportMtk7922EthernetInterface *>(arg0);
+    auto controller = OSDynamicCast(IO80211Controller, self->getController());
+    auto queue = controller ? controller->getWorkQueue() : nullptr;
+    if (!queue || !queue->inGate() || queue->onThread()) {
+        return kIOReturnNotPermitted;
+    }
+    return self->interface->prepareBSDInterface(self->getIfnet(), 0);
+}
+#endif
+
 IOReturn AirportMtk7922EthernetInterface::
 attachToDataLinkLayer( IOOptionBits options, void *parameter )
 {
     XYLog("%s\n", __FUNCTION__);
     char infName[IFNAMSIZ];
+#ifdef AIRPORT_WCL
+    if (!setInterfaceSubType(3)) {
+        return kIOReturnNotReady;
+    }
+#endif
     IOReturn ret = super::attachToDataLinkLayer(options, parameter);
     if (ret == kIOReturnSuccess && interface) {
         UInt8 builtIn = 0;
@@ -41,11 +63,26 @@ attachToDataLinkLayer( IOOptionBits options, void *parameter )
         if (OSDynamicCast(IOEthernetController, getController())->getHardwareAddress(&addr) == kIOReturnSuccess)
             setProperty(kIOMACAddress,  (void *) &addr,
                         kIOEthernetAddressSize);
+#ifdef AIRPORT_WCL
+        ret = gMtkCommandGate ? gMtkCommandGate->runAction(prepareBSDGated, this) : kIOReturnNotReady;
+        if (ret != kIOReturnSuccess) {
+            super::detachFromDataLinkLayer(options, parameter);
+            isAttach = false;
+            return ret;
+        }
+        isAttach = true;
+        interface->registerService();
+#else
         interface->registerService();
         interface->prepareBSDInterface(getIfnet(), 0);
+#endif
 //        ret = bpf_attach(getIfnet(), DLT_RAW, 0x48, &AirportMtk7922EthernetInterface::bpfOutputPacket, &AirportMtk7922EthernetInterface::bpfTap);
     }
+#ifdef AIRPORT_WCL
+    isAttach = ret == kIOReturnSuccess;
+#else
     isAttach = true;
+#endif
     return ret;
 }
 

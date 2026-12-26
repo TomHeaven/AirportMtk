@@ -56,6 +56,54 @@ public:
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
     struct ieee80211com *get80211Controller() override;
+    /* MTBP pinned BSSID (all-zero = none); used by WCL join override so a
+     * diagnostic pin also applies to airportd-initiated joins. */
+    void getBssidPin(uint8_t out[6]) const {
+        for (int i = 0; i < 6; i++)
+            out[i] = fBssidPin[i];
+    }
+    /* Boot/association timeline ring (published as MtkEvtLog); safe to call
+     * from net80211/WCL callbacks as well as the RX poll thread. */
+    void noteEvent(const char *fmt, ...);
+    /* Reconnect fast path: when a join targets the BSS we were just
+     * associated with (e.g. the AP's 3s DEAUTH r=2 after power toggle),
+     * allow the next hw scan to cover only its known channel.  Falls back
+     * to a full scan if the target is not found. */
+    bool armJoinFastScan(const uint8_t bssid[6]);
+    bool armJoinFastScanChannel(const uint8_t bssid[6], uint8_t chan,
+                                uint8_t band);
+    /* BSSID -> last seen channel cache (survives net80211 INIT/tree clear at
+     * boot MAC reconfig); lets the first WCL join fast-scan the requested
+     * BSS's channel instead of a full scan. */
+    bool lookupKnownBssChan(const uint8_t bssid[6], uint8_t *chan,
+                            uint8_t *band) const;
+    bool joinFastScanDone() const { return fScanFastDone; }
+    uint8_t joinFastScanChan() const {
+        return fScanFastDone ? fJoinScanChan : 0;
+    }
+    /* Record AP DEAUTH r=2 time: if airportd re-joins late (>5.5s), allow
+     * another targeted fast scan even after the rapid-retry streak cap. */
+    /* Wait (bounded) for leave-frame TXS completion + TX DMA consume before
+     * state teardown/suspend; logs `MtkLeaveTx`/event for verification. */
+    uint32_t txMgmtCount() const { return fTxMgmt; }
+    uint32_t txFailCount() const { return fTxFail; }
+    uint32_t txsCount() const { return fTxsCount; }
+    uint32_t txsErrCount() const { return fTxsErr; }
+    void waitLeaveTx(const char *tag, uint32_t maxMs, uint32_t txsBefore,
+                     uint32_t mgmtBefore, uint32_t failBefore,
+                     uint32_t errBefore);
+    void noteDeauthForFastScan(uint32_t reason) {
+        if (reason == 2)
+            fLastDeauthTick = mach_absolute_time();
+    }
+    /* WCL leaveWCLNetwork() already transmitted RUN->leave DISASSOC+DEAUTH
+     * (and at power-off both get TXS 1/1 in ~1ms).  disable() uses this to
+     * avoid sending a redundant DEAUTH after the AP already tore us down. */
+    void markWclLeave() { fWclLeaveTick = mach_absolute_time(); }
+    bool wclLeaveRecent() const {
+        return fWclLeaveTick != 0 &&
+               (mach_absolute_time() - fWclLeaveTick) < 2000000000ULL;
+    }
 #ifdef AIRPORT_WCL
     IOReturn setScanHomeAwayTime(uint32_t milliseconds) override {
         if (fIc != NULL)
@@ -65,6 +113,17 @@ public:
 #endif
     MtkDriverInfo *getDriverInfo() override;
     MtkDriverController *getDriverController() override;
+    bool isMT7922() override;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    bool awdlEngineReady() override;
+    IOReturn transmitAwdlAnnouncement(const uint8_t *, size_t, MtkAwdl::TxKind, uint8_t, bool) override;
+    void flushAwdlData() override;
+    uint8_t getAwdlChannel(bool &allowed, uint8_t *visitHome = nullptr, uint8_t *windowChannel = nullptr) override;
+    void serviceAwdlSlots(const uint8_t *, const MtkAwdl::VisitIntent * = nullptr) override;
+    bool readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &) override;
+    IOReturn setAwdlMacAddress(const uint8_t *, bool) override;
+    int serviceAwdlRx() override;
+#endif
 
     // MtkDriverInfo
     const char *getFirmwareVersion() override;
@@ -364,6 +423,41 @@ private:
     uint32_t fScanRuns;
     // P4 TX: mgmt/data TX on data ring + channel switch + STA_REC_UPDATE
     int mwxTxFrame(struct ieee80211com *ic, mbuf_t m, struct ieee80211_node *ni);
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    int mwxAwdlTxRaw(const uint8_t *bytes, size_t length, bool doorbell);
+    bool rxAwdlDispatch(const uint8_t *fr, uint32_t flen, uint8_t chan, int32_t rssi_dbm);
+    bool awdlRxEnqueue(mbuf_t packet, uint8_t chan, int32_t rssi, uint8_t action);
+    int awdlPeerSendBss(const uint8_t *mac, uint8_t channel, bool enable);
+    int awdlPeerSendRlm(uint8_t channel);
+    int awdlPeerSendSta(const uint8_t *mac, uint8_t channel, int stage);
+    int awdlPeerInstall(const uint8_t *mac, uint8_t channel);
+    int awdlPeerRemove(void);
+    uint8_t fAwdlPeerMac[6] = {0};
+    uint8_t fAwdlPeerChannel = 0;
+    bool fAwdlPeerInstalled = false;
+    volatile int fAwdlPeerRemoveReq = 0;
+    uint8_t fAwdlMac[6] = {0};
+    bool fAwdlDevActive = false;
+    uint32_t fAwdlTxAnnOk = 0, fAwdlTxAnnFail = 0;
+    uint32_t fAwdlTxSvcOk = 0;
+    uint32_t fAwdlTxVerifiedSvcOk = 0;
+    int fAwdlRateIdx = -1;
+    uint32_t fAwdlTxDataOk = 0, fAwdlTxDataFail = 0;
+    uint32_t fAwdlTxBusy = 0;
+    uint32_t fAwdlRxAction = 0, fAwdlRxData = 0, fAwdlRxErr = 0;
+    uint32_t fAwdlRxAmsdu = 0, fAwdlRxAmsduSub = 0;
+    uint32_t fAwdlRxDropped = 0;
+    static constexpr uint32_t kAwdlRxQueueSize = 64;
+    struct AwdlRxItem {
+        mbuf_t packet;
+        uint8_t chan;
+        int32_t rssi;
+        uint8_t action;
+    };
+    AwdlRxItem fAwdlRxQueue[kAwdlRxQueueSize] = {};
+    uint32_t fAwdlRxqHead = 0, fAwdlRxqTail = 0;
+    IOLock *fAwdlRxLock = nullptr;
+#endif
     int mcuSetChannel(struct ieee80211com *ic, struct ieee80211_node *ni);
     int mcuStaUpdate(struct ieee80211com *ic, struct ieee80211_node *ni, bool add, bool isnew);
     int mcuStaBssUpdate(struct ieee80211com *ic, struct ieee80211_node *ni);
@@ -388,9 +482,49 @@ private:
     uint64_t fStuckTick;               /* mach tick of last stuck-port recovery */
     uint32_t fStuckReconnects;
     bool fStuckDirectTried;
+    /* Early missing-M1 retry: AP deauths reason 2 ~3.1s after an ASSOC
+     * whose 4-way handshake never starts (no EAPOL M1).  Retrying AUTH/
+     * ASSOC ourselves once no EAPOL arrives for a short window clears the
+     * stale AP session without waiting for the AP deauth + airportd's
+     * ~11s rejoin delay. */
+    uint32_t fRunEapolBase;
+    uint32_t fEarlyRetryCount;
+    bool fEarlyRetryDone;
+    /* True from a power-on/wake enable() until the first port_valid: power
+     * toggle AP recoveries often need several DEAUTH cycles, and early
+     * retries only stretch each cycle (AP still deauths 3.1s after the last
+     * ASSOC).  Cold boot keeps early retries; toggle uses the old cadence. */
+    bool fPmWakeSession;
+    bool fEverConnected;      /* any ni_port_valid since driver init */
+    /* Boot/association event ring (ms tick + compact message). */
+    char fEvtRing[192][88];
+    volatile uint32_t fEvtRingIdx;
+    uint32_t fEvtPubIdx;
+    char fEvtPub[12288];
+    bool fLastPortValid;
+    uint32_t fEvtLastDeauthN, fEvtLastDisassocN;
     uint32_t fRxRxd3More, fRxRxd3End, fRxWidxLast;
     bool fScanActive;
     uint64_t fScanStartTick;
+    uint8_t fLastRunBssid[6];
+    uint8_t fLastRunChan, fLastRunBand;
+    bool fLastRunValid;
+    uint64_t fLastRunTick;
+    uint8_t fJoinScanBssid[6], fJoinScanChan, fJoinScanBand;
+    volatile bool fScanFastPending, fScanRestartReq, fScanTargetOnly, fScanTargetTried;
+    volatile bool fScanFastDone;
+    uint32_t fFastScanStreak;
+    uint64_t fScanIdleTick;
+    uint32_t fScanWatchdogCount;
+    uint64_t fLastDeauthTick;
+    uint64_t fWclLeaveTick;
+    /* BSSID -> channel cache for join fast-scan (persists across disable). */
+    uint8_t fBssChanBssid[16][6];
+    uint8_t fBssChanNum[16];
+    uint8_t fBssChanBand[16];
+    uint64_t fBssChanTick[16];
+    uint32_t fBssChanNext;
+    void rememberBssChan(const uint8_t bssid[6], uint8_t chan);
     bool fCrashReported;
     uint32_t fAuthTestTries;
     uint64_t fAuthRetryTick;
@@ -474,6 +608,10 @@ private:
     int fRegWrState[4];      /* MTRW: 1 = slot active (auto-revert 8s) */
     uint64_t fRtsCheckTick;  /* periodic PCR1 self-heal timer */
     uint32_t fRtsFixCount;   /* number of PCR1 self-heal rewrites */
+    uint64_t fRxFiltCheckTick; /* periodic RFCR relax watchdog */
+    uint32_t fRxFiltFixCount;  /* RFCR relax rewrites by watchdog */
+    uint32_t fRxDropOtherBss;  /* RX frames dropped: A2 != our BSSID */
+    uint32_t fRxDropNotMe;     /* RX unicast frames dropped: A1 != ic_myaddr */
     int fRegSaveOk;
     int fRxBudget;         /* RX frames processed per poll (MTBZ marker) */
     int fRxBudgetChg;
@@ -490,6 +628,12 @@ private:
     uint16_t fTxBaLastSsn, fTxBaLastWin;
     uint32_t fTxEapol, fRxEapol, fTxProt, fRxProt, fRxHwdec, fRxErrors;
     uint32_t fTxEapolKind[4], fRxEapolKind[4];
+    uint32_t fRunDataRx, fRunBeaconRx, fRunProtRx;
+    uint32_t fRunSnapLen;
+    uint8_t fRunSnapValid, fRunSnapFc[2], fRunSnap[24];
+    uint32_t fRunMgmtOther, fRunCtlRx;
+    uint32_t fTxMgmtSnapLen, fRxAssocSnapLen;
+    uint8_t fTxMgmtSnap[128], fRxAssocSnap[128];
     uint32_t fPollTicks;
     uint32_t fLastStaState;
     bool fScanPending;
@@ -550,6 +694,8 @@ private:
     uint32_t fStaStatus;
     bool fStaAdded;
     uint32_t fCurChan;
+    uint8_t fCurChanCenter, fCurChanBw;
+    bool fCurChanValid;
     bool fAuthTestDone;
     bool fFwLoaded;
     bool fMacInited;

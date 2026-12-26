@@ -1530,6 +1530,16 @@ ieee80211_end_scan(struct _ifnet *ifp)
         }
 #endif
         if (ic->ic_state != IEEE80211_S_RUN) {
+#ifdef AIRPORT_WCL
+            /* WCL join not requested (e.g. the scan started by leaveWCLNetwork
+             * after an AP DEAUTH while airportd is about to re-join): every
+             * node is rejected by ieee80211_match_bss(), so cycling through
+             * phymodes only burns ~11s (three NS SCAN passes) before airportd
+             * re-joins.  Stop after this pass; startWCLJoin() will kick a
+             * fresh targeted scan once it sets ic_wcl_join_requested. */
+            if (!ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested)
+                return;
+#endif
             /*
              * Reset the list of channels to scan and scan the next mode
              * if nothing has been found.

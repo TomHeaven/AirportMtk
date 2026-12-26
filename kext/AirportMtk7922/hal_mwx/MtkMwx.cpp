@@ -19,7 +19,12 @@
  */
 
 #include <HAL/MtkTcpDiag.h>
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+#include <HAL/Awdl/AWDLChannels.hpp>
+#include <HAL/MtkAwdlAnnouncement.hpp>
+#endif
 #include <mach/mach_time.h>
+#include <stdarg.h>
 #include "MtkMwx.hpp"
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include "mtk_mwx_reg.h"
@@ -35,7 +40,31 @@ extern uint32_t gMtkDelivOk, gMtkDelivDup, gMtkDelivGap, gMtkDelivBack, gMtkDeli
 #include <IOKit/IODMACommand.h>
 #include <net80211/ieee80211_node.h>
 #include <net80211/ieee80211_priv.h>
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+#include <HAL/MtkAwdlDiagnostics.hpp>
+void mtkAwdlRxKick(IOEthernetController *);
+#endif
 #include <FwData.h>
+
+/* RFCR drop bits cleared during scan/join. When AWDL is armed, also clear
+ * A2/A3 address filters + multicast-filtered so AWDL Action/Data frames
+ * (addr2 = peer AWDL MAC, addr3 = AWDL BSSID 00:25:00:ff:94:73) are not
+ * dropped by the MAC receive filter. */
+static void *
+mtk_append_tlv(uint8_t *buf, size_t *off, size_t cap, uint16_t tag,
+               size_t total_len, uint16_t *num);
+
+static uint32_t
+mtkRfcrRelaxMask(void)
+{
+    uint32_t mask = 0x00000020U | 0x00000040U | 0x00000800U |
+                    0x00020000U | 0x00040000U | 0x00080000U;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    if (mtk_awdl_diagnostics_enabled())
+        mask |= 0x00000080U | 0x00000100U | 0x00000200U | 0x00000400U;
+#endif
+    return mask;
+}
 
 /* P7 RX cross-poll batch accumulation experiment (MTAC marker):
  * hold data frames across polls and flush if_input when gRxAccumTarget
@@ -53,7 +82,10 @@ static int gRxAccumChg;
  * runtime experiment marker MTPI<c> sets it (0/def=1000, 1=500, 2=250,
  * 3=125).  Lower values reduce RX discovery latency for TCP ACKs at the
  * cost of more empty polls. */
-int gMtkIdlePollUs = 1000;
+/* Idle RX poll interval (us). 250us measured on 2026-12-26 via MTPI2:
+ * ping en3 avg 6.9ms (vs 7.8ms @1ms), curl 23.3 MB/s (vs 22.0 MB/s).
+ * Active polls still use 100us (V2 rxPollAction). */
+int gMtkIdlePollUs = 250;
 
 /* P8: 802.11d Country IE (element id 7).  Layout:
  *   tag(1)=7 | len(1) | country string(3, e.g. "CN ") | optional channel triples
@@ -1242,6 +1274,7 @@ hwReinitFull()
     }
     regWrite(MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
     fFwLoaded = false;
+    fCurChanValid = false;
     rv = mwxLoadFirmware();
     if (rv != 0) {
         hwProp("MtkPmReinit", "fw-load");
@@ -1259,8 +1292,7 @@ hwReinitFull()
     {
         int rvad = mcuUniAddDev(true);
         int rvtx = mcuSetEdca(fIc);
-        const uint32_t relax = 0x00000020 | 0x00000040 | 0x00000800 |
-                               0x00020000 | 0x00040000 | 0x00080000;
+        const uint32_t relax = mtkRfcrRelaxMask();
 
         regRmw(MT_WF_RFCR(0), 0, relax);
         regRmw(MT_WF_RFCR(1), 0, relax);
@@ -1304,6 +1336,26 @@ hwProp(const char *key, const char *val)
     IOService *svc = getController();
     if (svc != NULL && val != NULL)
         svc->setProperty(key, val);
+}
+
+void MtkMwx::
+noteEvent(const char *fmt, ...)
+{
+    char body[72];
+    va_list ap;
+    uint64_t ns = 0;
+    uint32_t idx;
+
+    if (fmt == NULL)
+        return;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    va_start(ap, fmt);
+    vsnprintf(body, sizeof(body), fmt, ap);
+    va_end(ap);
+    idx = fEvtRingIdx;
+    fEvtRingIdx = idx + 1;
+    snprintf(fEvtRing[idx % 192], sizeof(fEvtRing[0]), "%llu %s",
+             (unsigned long long)(ns / 1000000ULL), body);
 }
 
 void MtkMwx::
@@ -2410,6 +2462,16 @@ attach(IOPCIDevice *device)
         if (fTxLock == NULL)
             return false;
     }
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    if (fAwdlRxLock == NULL) {
+        fAwdlRxLock = IOLockAlloc();
+        if (fAwdlRxLock == NULL)
+            return false;
+    }
+    fAwdlRxqHead = fAwdlRxqTail = 0;
+    for (uint32_t qi = 0; qi < kAwdlRxQueueSize; qi++)
+        fAwdlRxQueue[qi].packet = NULL;
+#endif
     fTxInProgress = 0;
     fTxRaceCount = 0;
     fPmHandshakeFailed = false;
@@ -2626,8 +2688,7 @@ attach(IOPCIDevice *device)
                  * so scan beacons/probe responses can reach the host rings. */
                 uint32_t pre0 = regRead(MT_WF_RFCR(0));
                 uint32_t pre1 = regRead(MT_WF_RFCR(1));
-                const uint32_t relax = 0x00000020 | 0x00000040 | 0x00000800 |
-                                       0x00020000 | 0x00040000 | 0x00080000;
+                const uint32_t relax = mtkRfcrRelaxMask();
                 regRmw(MT_WF_RFCR(0), 0, relax);
                 regRmw(MT_WF_RFCR(1), 0, relax);
                 uint32_t post0 = regRead(MT_WF_RFCR(0));
@@ -2658,6 +2719,9 @@ attach(IOPCIDevice *device)
     strlcpy(ifp->if_xname, "mtk0", IFNAMSIZ);
     fTxWcid = 1;
     fCurChan = 0;
+    fCurChanCenter = 0;
+    fCurChanBw = 0;
+    fCurChanValid = false;
     fStaAdded = false;
     fAuthTestDone = false;
     fAuthTestTries = 0;
@@ -2679,10 +2743,43 @@ attach(IOPCIDevice *device)
     fStuckTick = 0;
     fStuckReconnects = 0;
     fStuckDirectTried = false;
+    fRunEapolBase = 0;
+    fEarlyRetryCount = 0;
+    fEarlyRetryDone = false;
+    fPmWakeSession = false;
+    fEverConnected = false;
+    fEvtRingIdx = 0;
+    fEvtPubIdx = 0;
+    memset(fEvtRing, 0, sizeof(fEvtRing));
+    fEvtPub[0] = '\0';
+    fLastPortValid = false;
+    fEvtLastDeauthN = 0;
+    fEvtLastDisassocN = 0;
     fRxRxd3More = fRxRxd3End = fRxWidxLast = 0;
     fScanStartTick = 0;
     fScanActive = false;
     fScanPending = false;
+    memset(fLastRunBssid, 0, sizeof(fLastRunBssid));
+    fLastRunChan = fLastRunBand = 0;
+    fLastRunValid = false;
+    fLastRunTick = 0;
+    memset(fJoinScanBssid, 0, sizeof(fJoinScanBssid));
+    fJoinScanChan = fJoinScanBand = 0;
+    fScanFastPending = false;
+    fScanRestartReq = false;
+    fScanTargetOnly = false;
+    fScanTargetTried = false;
+    fScanFastDone = false;
+    fFastScanStreak = 0;
+    fScanIdleTick = 0;
+    fScanWatchdogCount = 0;
+    fLastDeauthTick = 0;
+    fWclLeaveTick = 0;
+    memset(fBssChanBssid, 0, sizeof(fBssChanBssid));
+    memset(fBssChanNum, 0, sizeof(fBssChanNum));
+    memset(fBssChanBand, 0, sizeof(fBssChanBand));
+    memset(fBssChanTick, 0, sizeof(fBssChanTick));
+    fBssChanNext = 0;
     fBgScanReq = 0;
     fBgScanActive = 0;
     fBgScanRuns = 0;
@@ -2763,6 +2860,10 @@ attach(IOPCIDevice *device)
     }
     fRtsCheckTick = 0;
     fRtsFixCount = 0;
+    fRxFiltCheckTick = 0;
+    fRxFiltFixCount = 0;
+    fRxDropOtherBss = 0;
+    fRxDropNotMe = 0;
     fRxBudget = 64;
     fRxBudgetChg = 0;
     fRxPollMax = 256;
@@ -2787,6 +2888,15 @@ attach(IOPCIDevice *device)
     fTxEapol = fRxEapol = fTxProt = fRxProt = fRxHwdec = fRxErrors = 0;
     memset(fTxEapolKind, 0, sizeof(fTxEapolKind));
     memset(fRxEapolKind, 0, sizeof(fRxEapolKind));
+    fRunDataRx = fRunBeaconRx = fRunProtRx = 0;
+    fRunMgmtOther = fRunCtlRx = 0;
+    fRunSnapLen = 0;
+    fRunSnapValid = 0;
+    fRunSnapFc[0] = fRunSnapFc[1] = 0;
+    memset(fRunSnap, 0, sizeof(fRunSnap));
+    fTxMgmtSnapLen = fRxAssocSnapLen = 0;
+    memset(fTxMgmtSnap, 0, sizeof(fTxMgmtSnap));
+    memset(fRxAssocSnap, 0, sizeof(fRxAssocSnap));
     fRxPendHigh = 0;
     fPollDurMax = fPollMcuDurMax = fPollRxDurMax = fIfInputDurMax = 0;
     fPollGapLast = fPollGapAvg = 0;
@@ -2888,21 +2998,77 @@ enable(IONetworkInterface *netif)
         return kIOReturnSuccess;
     }
 #ifdef AIRPORT_WCL
+    bool wclMacSync = false;
     mtk_wcl_notify(fIc, IEEE80211_EVT_DRIVER_RESET_BEGIN);
-#endif
-    /* P5 sleep/wake: recover firmware from PCI/system sleep before scanning */
-    if (fSuspended) {
-        int rvr = hwResume();
-        hwProp("MtkPmWake", rvr == 0 ? "ok" : "resume-failed");
-        if (rvr == 0) {
-            /* Re-assert rate/power table after hwResume fast path; power
-             * toggle (networksetup off/on) resumes without a full firmware
-             * reload and firmware TX power/rate state can otherwise be
-             * stale on the first reassociation. */
-            (void)mcuSetRateTxpower();
-            macApplyRtsThresh("resume");
+    /* Ref: Arxusion/AirportMtkWlan mwx_init_hw(): use the address the upper
+     * layers set (macOS private Wi-Fi address) for net80211 TX and the
+     * firmware vif (omac_addr), otherwise the AP/PTK know the factory MAC
+     * while DHCP runs on the private one. */
+    {
+        uint8_t newmac[6];
+        memcpy(newmac, fIc->ic_ac.ac_enaddr, 6);
+        if ((newmac[0] | newmac[1] | newmac[2] | newmac[3] |
+             newmac[4] | newmac[5]) != 0 &&
+            memcmp(newmac, fIc->ic_myaddr, 6) != 0) {
+            char ms[96];
+            memcpy(fIc->ic_myaddr, newmac, 6);
+            snprintf(ms, sizeof(ms),
+                     "applied %02x:%02x:%02x:%02x:%02x:%02x",
+                     newmac[0], newmac[1], newmac[2], newmac[3],
+                     newmac[4], newmac[5]);
+            hwProp("MtkMacSync", ms);
+            noteEvent("MAC sync %02x%02x%02x%02x%02x%02x",
+                      newmac[0], newmac[1], newmac[2],
+                      newmac[3], newmac[4], newmac[5]);
+            wclMacSync = true;
         }
     }
+#endif
+    /* P5 sleep/wake: recover firmware from PCI/system sleep before scanning.
+     * Force a full firmware/hardware reinit instead of the fast hwResume()
+     * path: after Wi-Fi power toggle / wake, the fast resume left RX/WTBL/BA
+     * state inconsistent, so the AP accepted AUTH/ASSOC but the next
+     * associations got DEAUTH reason 2 after ~3s (no EAPOL M1 seen) until
+     * many retries/timeouts.  hwReinitFull() resets WFSYS/DMA, reloads the
+     * firmware, rebuilds rings and clears fStaAdded/key/BA state like a cold
+     * boot, while preserving the interface MAC via mcuUniAddDev(). */
+    if (fSuspended) {
+        /* Power-on/wake enable: suppress early missing-M1 retries until the
+         * first link succeeds (see fPmWakeSession).  Cold-boot private-MAC
+         * setHardwareAddress() also bounces disable()->enable(), but
+         * fEverConnected is still false before the first connection, and
+         * power-on can also trigger a MAC reconfig (random -> private MAC),
+         * so use fEverConnected alone: no connection yet = cold boot. */
+        fPmWakeSession = fEverConnected;
+        int rvr = hwReinitFull();
+        if (rvr != 0)
+            rvr = hwResume();
+        hwProp("MtkPmWake", rvr == 0 ? "ok-reinit" : "resume-failed");
+        if (rvr == 0)
+            macApplyRtsThresh("resume");
+    }
+#ifdef AIRPORT_WCL
+    /* Re-program the vif address AFTER the firmware/DMA are awake: disable()
+     * suspended the firmware (hwSuspend), so MCU commands issued before
+     * hwResume() would time out and leave DEV_INFO/OMAC on the factory MAC
+     * (auth/assoc responses to the private MAC then fail). */
+    if (wclMacSync && fFwLoaded && !fSuspended) {
+        int rvme = mcuSetMacEnable(0, 1);
+        int rvoff = mcuUniAddDev(false);
+        int rvon = mcuUniAddDev(true);
+        int rvtx = mcuSetEdca(fIc);
+        char md[160];
+        snprintf(md, sizeof(md),
+                 "me=%d off=%d on=%d st=0x%x edca=%d my=%02x:%02x:%02x:%02x:%02x:%02x",
+                 rvme, rvoff, rvon, (unsigned)fAddDevStatus, rvtx,
+                 fIc->ic_myaddr[0], fIc->ic_myaddr[1], fIc->ic_myaddr[2],
+                 fIc->ic_myaddr[3], fIc->ic_myaddr[4], fIc->ic_myaddr[5]);
+        hwProp("MtkMacReprog", md);
+        noteEvent("MAC reprog me=%d off=%d on=%d st=0x%x",
+                  rvme, rvoff, rvon, (unsigned)fAddDevStatus);
+        XYLog("%s: mac reprog %s\n", __FUNCTION__, md);
+    }
+#endif
     /*
      * P3: interface up -> run one synchronous hw scan and feed results into
      * net80211; leave ic_state = SCAN so the bridge's setSCAN_REQ accepts
@@ -2924,15 +3090,52 @@ enable(IONetworkInterface *netif)
 #ifdef AIRPORT_WCL
     if (fIc != NULL) {
         if (fFwLoaded && fScanReady) {
+            /* WCL scan/join requests require the interface to be RUNNING
+             * (same semantics as iwx/iwm device activate). */
+            ifp->if_flags |= IFF_RUNNING;
             mtk_wcl_notify(fIc, IEEE80211_EVT_DRIVER_READY);
         } else {
-            if (ifp->if_flags & IFF_UP)
-                ifp->if_flags &= ~IFF_UP;
+            ifp->if_flags &= ~(IFF_UP | IFF_RUNNING);
             mtk_wcl_notify(fIc, IEEE80211_EVT_DRIVER_STOPPED);
         }
     }
 #endif
     return kIOReturnSuccess;
+}
+
+void MtkMwx::
+waitLeaveTx(const char *tag, uint32_t maxMs, uint32_t txsBefore,
+            uint32_t mgmtBefore, uint32_t failBefore, uint32_t errBefore)
+{
+    if (!fDmaInited || fDmaTx.count == 0)
+        return;
+    uint32_t want = fTxMgmt - mgmtBefore;
+    if (want == 0)
+        want = 1;
+    bool dmaOk = false;
+    uint64_t t0 = mach_absolute_time();
+    for (uint32_t i = 0; i < maxMs; i++) {
+        uint32_t raw = regRead(MT_TX_DATA_RING_BASE + MT_DMA_DMA_IDX);
+        if (raw != 0xffffffffU && raw % fDmaTx.count == fDmaTx.prod)
+            dmaOk = true;
+        if (dmaOk && (fTxsCount - txsBefore) >= want)
+            break;
+        IOSleep(1);
+    }
+    uint64_t el = (mach_absolute_time() - t0) / 1000000ULL;
+    uint32_t dt = fTxsCount - txsBefore;
+    uint32_t dm = fTxMgmt - mgmtBefore;
+    uint32_t df = fTxFail - failBefore;
+    uint32_t de = fTxsErr - errBefore;
+    char dg[192];
+    snprintf(dg, sizeof(dg),
+             "%s mgmt+%u fail+%u err+%u txs+%u/%u dma=%d %llums",
+             tag ? tag : "LEAVE", (unsigned)dm, (unsigned)df,
+             (unsigned)de, (unsigned)dt, (unsigned)want, dmaOk ? 1 : 0,
+             (unsigned long long)el);
+    noteEvent("%s", dg);
+    hwProp("MtkLeaveTx", dg);
+    XYLog("%s: %s\n", __FUNCTION__, dg);
 }
 
 IOReturn MtkMwx::
@@ -2947,6 +3150,9 @@ disable(IONetworkInterface *netif)
         return kIOReturnSuccess;
     }
     ifp->if_flags &= ~IFF_UP;
+#ifdef AIRPORT_WCL
+    ifp->if_flags &= ~IFF_RUNNING;
+#endif
     /* P5 sleep/wake/power-off: abort any in-flight firmware scan/bgscan and
      * clear all deferred scan state so a stale SCAN_DONE deferral or queued
      * scanStartAsync cannot survive across suspend and post into IO80211
@@ -2964,6 +3170,14 @@ disable(IONetworkInterface *netif)
     fScanDoneCount = 0;
     fScanDoneEid = 0;
     fScanDoneLen = 0;
+    fScanFastPending = false;
+    fScanRestartReq = false;
+    fScanTargetOnly = false;
+    fScanTargetTried = false;
+    fScanFastDone = false;
+    fFastScanStreak = 0;
+    fScanIdleTick = 0;
+    fLastDeauthTick = 0;
     fPendingNsValid = false;
     if (fIc->ic_flags & (IEEE80211_F_BGSCAN | IEEE80211_F_ASCAN))
         fIc->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_ASCAN);
@@ -2973,8 +3187,58 @@ disable(IONetworkInterface *netif)
     fAuthTestDone = false;
     fAuthTestTries = 0;
     fAuthRetryTick = 0;
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    if (fAwdlPeerInstalled)
+        (void)awdlPeerRemove();
+#endif
+    /* Tell the AP we are leaving while still associated/RUN before tearing
+     * down TX/DMA.  A fast reboot/power-off otherwise leaves our private
+     * MAC's STA/key session cached on the mesh node; the AP then stalls the
+     * next 4-way handshake until its ~60s stale-session timeout (observed
+     * boot reconnect delay).  Match OpenBSD mwx_stop: send DEAUTH reason
+     * AUTH_LEAVE and give TX/DMA ~30ms to flush before hwSuspend(). */
+    bool sentLeave = false;
+    if (wclLeaveRecent()) {
+        /* WCL leaveWCLNetwork() already sent DISASSOC+DEAUTH (both ACKed
+         * with TXS 1/1 in ~1ms at power-off); a second DEAUTH after the AP
+         * cleared our STA entry only adds ~180ms of no-TXS waits. */
+        noteEvent("DISABLE leave skip wcl");
+    } else if (fIc->ic_state == IEEE80211_S_RUN && fIc->ic_bss != NULL &&
+        fIc->ic_opmode == IEEE80211_M_STA && fFwLoaded && fDmaInited &&
+        fMcuCoredump == 0) {
+        uint8_t bss[6];
+        memcpy(bss, fIc->ic_bss->ni_bssid, 6);
+        uint32_t txs0 = fTxsCount;
+        uint32_t mgmt0 = fTxMgmt;
+        uint32_t fail0 = fTxFail;
+        uint32_t err0 = fTxsErr;
+        if (fIc->ic_send_mgmt != NULL)
+            (void)(*fIc->ic_send_mgmt)(fIc, fIc->ic_bss,
+                                       IEEE80211_FC0_SUBTYPE_DEAUTH,
+                                       IEEE80211_REASON_AUTH_LEAVE, 0);
+        noteEvent("DISABLE leave bss=%02x%02x%02x%02x%02x%02x",
+                  bss[0], bss[1], bss[2], bss[3], bss[4], bss[5]);
+        XYLog("%s: sent leave DEAUTH to AP, waiting for TXS\n", __FUNCTION__);
+        waitLeaveTx("DISABLE tx", 80, txs0, mgmt0, fail0, err0);
+        if (fTxsCount == txs0 && fIc->ic_send_mgmt != NULL &&
+            fIc->ic_state == IEEE80211_S_RUN) {
+            /* Leave DEAUTH did not get a TXS report: retry once more so the
+             * AP actually receives our leave (power-off/power-toggle path
+             * sometimes saw txs+0/1 with the first frame). */
+            uint32_t txs1 = fTxsCount;
+            uint32_t mgmt1 = fTxMgmt;
+            uint32_t fail1 = fTxFail;
+            uint32_t err1 = fTxsErr;
+            (void)(*fIc->ic_send_mgmt)(fIc, fIc->ic_bss,
+                                       IEEE80211_FC0_SUBTYPE_DEAUTH,
+                                       IEEE80211_REASON_AUTH_LEAVE, 0);
+            waitLeaveTx("DISABLE tx2", 80, txs1, mgmt1, fail1, err1);
+        }
+        sentLeave = true;
+    }
     if (fIc->ic_state != IEEE80211_S_INIT)
         ieee80211_new_state(fIc, IEEE80211_S_INIT, -1);
+    (void)sentLeave;
     /* P5 sleep/wake/power-off: put firmware into hif-suspend and hand it
      * ownership so it survives PCI D3 and can be resumed by hwResume(). */
     (void)hwSuspend();
@@ -3025,6 +3289,18 @@ free()
         IOLockFree(fTxLock);
         fTxLock = NULL;
     }
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    if (fAwdlRxLock != NULL) {
+        for (uint32_t qi = 0; qi < kAwdlRxQueueSize; qi++) {
+            if (fAwdlRxQueue[qi].packet != NULL) {
+                mbuf_freem(fAwdlRxQueue[qi].packet);
+                fAwdlRxQueue[qi].packet = NULL;
+            }
+        }
+        IOLockFree(fAwdlRxLock);
+        fAwdlRxLock = NULL;
+    }
+#endif
     hwTeardown();
     if (fIc != NULL) {
         IOFree(fIc, sizeof(struct ieee80211com));
@@ -3068,6 +3344,1020 @@ is5GBandSupport()
 {
     return true;
 }
+
+bool MtkMwx::
+isMT7922()
+{
+    return fHwType == MWX_HW_MT7922;
+}
+
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+/* Minimal AWDL HAL engine (Stage 2, incremental): home-channel AWDL on the
+ * associated social channel (149 on 5 GHz Home), raw TX on HW_BSSID_1 and RX
+ * dispatch to MtkAWDLInterface. Offchannel visits/WTBL peer BA come later. */
+static bool
+mtkAwdlChanAllowed(struct ieee80211com *ic, uint8_t ch)
+{
+    if (ic == NULL || ch == 0 || ch > IEEE80211_CHAN_MAX)
+        return false;
+    const struct ieee80211_channel *c = &ic->ic_channels[ch];
+    const unsigned want = (ch == 6) ? 2437U : (5000U + 5U * ch);
+    return c->ic_freq == want &&
+           !(c->ic_flags & (IEEE80211_CHAN_DFS | IEEE80211_CHAN_PASSIVE));
+}
+
+/* AWDL maximum advertised bandwidth (reference default 80 MHz, overridable
+ * with amtk_awdl_bw=20/40/80 for A/B testing). */
+static uint8_t
+mtkAwdlMaxBw(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        int v = 80;
+        (void)PE_parse_boot_argn("amtk_awdl_bw", &v, sizeof(v));
+        cached = (v <= 20) ? 20 : (v <= 40 ? 40 : 80);
+    }
+    return (uint8_t)cached;
+}
+
+/* Associated operating bandwidth (20/40/80 MHz, AWDL capped at 80 like the
+ * reference mwx_awdl_associated_width/clampWidth path).  The host uses this
+ * for TLV 18 opclass selection: ch149 at 80 MHz must advertise OpClass 128
+ * (not 124 = 20 MHz), matching iPhone AWDL social-channel schedules. */
+static uint8_t
+mtkAwdlRadioWidth(struct ieee80211com *ic)
+{
+    const uint8_t cap = mtkAwdlMaxBw();
+    uint8_t width = 20;
+    if (ic != NULL && ic->ic_bss != NULL && ic->ic_bss->ni_chan != NULL) {
+        const struct ieee80211_node *ni = ic->ic_bss;
+        const struct ieee80211_channel *chan = ni->ni_chan;
+        if (chan->ic_center_freq1 != 0 && chan->ic_center_freq1 != chan->ic_freq) {
+            if (ni->ni_chw == IEEE80211_CHAN_WIDTH_160 ||
+                ni->ni_chw == IEEE80211_CHAN_WIDTH_80)
+                width = 80;
+            else if (ni->ni_chw == IEEE80211_CHAN_WIDTH_40)
+                width = 40;
+        }
+    }
+    if (width > cap)
+        width = cap;
+    return width;
+}
+
+bool MtkMwx::
+awdlEngineReady()
+{
+    /* MT7922 AWDL radio engine entry. Guard in AirportMtk7922::start() still
+     * requires ABI match + -mtkawdl=1 before arming. */
+    if (fAwdlRateIdx < 0) {
+        int idx = 2; /* 24 Mbps OFDM default for unicast AWDL data */
+        PE_parse_boot_argn("amtk_awdl_rate", &idx, sizeof(idx));
+        if (idx < 0) idx = 0;
+        if (idx > 10) idx = 10;
+        fAwdlRateIdx = idx;
+    }
+    return fHwType == MWX_HW_MT7922;
+}
+
+uint8_t MtkMwx::
+getAwdlChannel(bool &allowed, uint8_t *visitHome, uint8_t *windowChannel)
+{
+    allowed = false;
+    if (visitHome) *visitHome = 0;
+    if (windowChannel) *windowChannel = 0;
+    if (!fFwLoaded || fIc == NULL)
+        return 0;
+    struct ieee80211com *ic = fIc;
+    if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL ||
+        ic->ic_bss->ni_chan == NULL || ic->ic_bss->ni_chan == IEEE80211_CHAN_ANYC)
+        return 0;
+    const struct ieee80211_channel *ch = ic->ic_bss->ni_chan;
+    unsigned idx = ieee80211_chan2ieee(ic, ch);
+    if (idx == 0 || idx > 196)
+        return 0;
+    uint8_t channel = (uint8_t)idx;
+    bool ok = ItlAWDL::fixedScheduleChannel(channel) &&
+              !(ch->ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS));
+    allowed = ok;
+    if (windowChannel) *windowChannel = channel;
+    static bool diagValid = false;
+    static uint8_t diagChannel = 0;
+    static bool diagAllowed = false;
+    static uint8_t diagBw = 0;
+    const uint8_t bw = mtkAwdlRadioWidth(ic);
+    if (!diagValid || diagChannel != channel || diagAllowed != ok || diagBw != bw) {
+        diagValid = true;
+        diagChannel = channel;
+        diagAllowed = ok;
+        diagBw = bw;
+        char dg[96];
+        snprintf(dg, sizeof(dg), "ch=%u allowed=%d state=%d bw=%u", channel, ok ? 1 : 0,
+                 (int)ic->ic_state, bw);
+        hwProp("MtkAwdlHal", dg);
+    }
+    return channel;
+}
+
+void MtkMwx::
+serviceAwdlSlots(const uint8_t *slots, const MtkAwdl::VisitIntent *intent)
+{
+    (void)intent;
+    static bool diagValid = false;
+    static bool diagPresent = false;
+    static uint8_t diagSlots[16] = {};
+    const bool present = slots != NULL;
+    bool changed = !diagValid || present != diagPresent;
+    if (present && !changed)
+        changed = memcmp(diagSlots, slots, sizeof(diagSlots)) != 0;
+    if (!changed)
+        return;
+    diagValid = true;
+    diagPresent = present;
+    if (present)
+        memcpy(diagSlots, slots, sizeof(diagSlots));
+    else
+        memset(diagSlots, 0, sizeof(diagSlots));
+    char dg[128];
+    if (present)
+        snprintf(dg, sizeof(dg),
+                 "present=1 slots=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+                 diagSlots[0], diagSlots[1], diagSlots[2], diagSlots[3],
+                 diagSlots[4], diagSlots[5], diagSlots[6], diagSlots[7],
+                 diagSlots[8], diagSlots[9], diagSlots[10], diagSlots[11],
+                 diagSlots[12], diagSlots[13], diagSlots[14], diagSlots[15]);
+    else
+        snprintf(dg, sizeof(dg), "present=0");
+    hwProp("MtkAwdlSlots", dg);
+}
+
+/* ---- AWDL peer BSS (bss_idx=1) + STA/WTBL (WCID 14) setup ----
+ * Ported from reference MwxAwdlPeer::makeBssRequest / makeRlmRequest /
+ * buildStationRequest (AP-role BSS on HW_BSSID_1, peer STA role WCID 14,
+ * VHT 20 MHz 2SS, WTBL generic/rx/hdr_trans/ht/vht/smps). */
+
+int MtkMwx::
+awdlPeerSendBss(const uint8_t *mac, uint8_t channel, bool enable)
+{
+    struct {
+        uint8_t index, pad[3];
+        struct {
+            uint16_t tag, len;
+            uint8_t active, omac_idx, hw_bss_idx, band_idx;
+            uint32_t conn_type;
+            uint8_t conn_state, wmm_idx;
+            uint8_t bssid[6];
+            uint16_t bmc_tx_wlan_idx;
+            uint16_t bcn_interval;
+            uint8_t dtim_period, phymode;
+            uint16_t sta_idx;
+            uint16_t nonht_basic_phy;
+            uint8_t phymode_ext, pad2;
+        } __attribute__((packed)) basic;
+    } __attribute__((packed)) req;
+    uint32_t st = 0;
+    int rv;
+
+    if (!fFwLoaded || !fDmaInited || mac == NULL)
+        return EIO;
+    memset(&req, 0, sizeof(req));
+    req.index = HW_BSSID_1;
+    req.basic.tag = htole16(UNI_BSS_INFO_BASIC);
+    req.basic.len = htole16((uint16_t)sizeof(req.basic));
+    req.basic.active = enable ? 1 : 0;
+    req.basic.omac_idx = HW_BSSID_1;
+    req.basic.hw_bss_idx = HW_BSSID_1;
+    req.basic.band_idx = 0;
+    req.basic.conn_type = htole32(STA_TYPE_AP | NETWORK_INFRA);
+    /* UNI_BSS_INFO_BASIC conn_state: 0 = CONNECTED, 1 = DISCONNECTED. */
+    req.basic.conn_state = enable ? 0 : 1;
+    req.basic.wmm_idx = 0;
+    memcpy(req.basic.bssid, mac, 6);
+    req.basic.bmc_tx_wlan_idx = htole16(MWX_WTBL_RESERVED - 1);
+    if (enable) {
+        req.basic.bcn_interval = htole16(100);
+        req.basic.dtim_period = 1;
+    }
+    req.basic.phymode = (channel >= 36) ? 0x31 : 0x0e;
+    req.basic.sta_idx = htole16(MWX_WTBL_RESERVED - 1);
+    req.basic.nonht_basic_phy = htole16((channel >= 36) ?
+        PHY_TYPE_BIT_OFDM : (PHY_TYPE_BIT_HR_DSSS | PHY_TYPE_BIT_ERP));
+    req.basic.phymode_ext = 0;
+    rv = mcuSendWaitStatusT(MCU_UNI_CMD_BSS_INFO_UPDATE, &req, sizeof(req), &st, 500);
+    return rv != 0 ? rv : (st != 0 ? EIO : 0);
+}
+
+int MtkMwx::
+awdlPeerSendRlm(uint8_t channel)
+{
+    struct {
+        uint8_t index, pad[3];
+        struct {
+            uint16_t tag, len;
+            uint8_t control_channel, center_channel, center_channel2, bandwidth;
+            uint8_t tx_streams, rx_streams, short_slot, ht_op_info;
+            uint8_t secondary_offset, band, rsv[2];
+        } __attribute__((packed)) rlm;
+    } __attribute__((packed)) req;
+    uint32_t st = 0;
+    uint8_t streams;
+    int rv;
+
+    if (!fFwLoaded || !fDmaInited || channel == 0)
+        return EIO;
+    streams = (fNicNss >= 2) ? 2 : 1;
+    memset(&req, 0, sizeof(req));
+    req.index = HW_BSSID_1;
+    req.rlm.tag = htole16(UNI_BSS_INFO_RLM);
+    req.rlm.len = htole16((uint16_t)sizeof(req.rlm));
+    req.rlm.control_channel = channel;
+    req.rlm.center_channel = channel;
+    req.rlm.center_channel2 = 0;
+    req.rlm.bandwidth = CMD_CBW_20MHZ;
+    req.rlm.tx_streams = streams;
+    req.rlm.rx_streams = streams;
+    req.rlm.short_slot = 1;
+    req.rlm.ht_op_info = 0;
+    req.rlm.secondary_offset = 0;
+    req.rlm.band = (channel >= 36) ? 1 : 0;
+    rv = mcuSendWaitStatusT(MCU_UNI_CMD_BSS_INFO_UPDATE, &req, sizeof(req), &st, 500);
+    return rv != 0 ? rv : (st != 0 ? EIO : 0);
+}
+
+int MtkMwx::
+awdlPeerSendSta(const uint8_t *mac, uint8_t channel, int stage)
+{
+    uint8_t buf[1024];
+    uint8_t hdr_buf[sizeof(struct mtk_sta_req_hdr)];
+    struct mtk_sta_req_hdr *hdr;
+    size_t off;
+    uint16_t tlvnum = 0, wnum = 0;
+    const bool enable = (stage != 2);
+    const bool create = (stage == 0);
+    const bool associate = (stage == 1);
+    const bool vht = (channel >= 36);
+    const bool two = (fNicNss >= 2);
+    struct mtk_sta_rec_basic *basic;
+    struct mtk_sta_rec_phy *phy;
+    struct mtk_sta_rec_ra_info *ra;
+    struct mtk_sta_rec_ht *ht;
+    struct mtk_sta_rec_vht *vhtr;
+    struct mtk_sta_rec_state *state;
+    struct mtk_sta_rec_wtbl *wtbl;
+    uint32_t st = 0;
+    int rv;
+
+    if (!fFwLoaded || !fDmaInited || mac == NULL || channel == 0)
+        return EIO;
+    memset(buf, 0, sizeof(buf));
+    hdr = (struct mtk_sta_req_hdr *)buf;
+    off = sizeof(*hdr);
+
+    basic = (struct mtk_sta_rec_basic *)mtk_append_tlv(buf, &off, sizeof(buf),
+        STA_REC_BASIC, sizeof(*basic), &tlvnum);
+    if (basic == NULL)
+        return ENOSPC;
+    /* AP-role BSS (STA_TYPE_AP) -> peer uses STA role (STA_TYPE_STA). */
+    basic->conn_type = htole32(STA_TYPE_STA | NETWORK_INFRA);
+    basic->conn_state = enable ? CONN_STATE_PORT_SECURE : CONN_STATE_DISCONNECT;
+    basic->qos = enable ? 1 : 0;
+    basic->aid = htole16(enable ? 1 : 0);
+    memcpy(basic->peer_addr, mac, 6);
+    basic->extra_info = htole16(EXTRA_INFO_VER | (create ? EXTRA_INFO_NEW : 0));
+
+    if (enable) {
+        phy = (struct mtk_sta_rec_phy *)mtk_append_tlv(buf, &off, sizeof(buf),
+            STA_REC_PHY, sizeof(*phy), &tlvnum);
+        if (phy == NULL)
+            return ENOSPC;
+        phy->basic_rate = htole16(0x0150);
+        phy->phy_type = PHY_TYPE_BIT_HT | PHY_TYPE_BIT_OFDM | PHY_TYPE_BIT_VHT;
+        phy->ampdu = 0x1b;
+        phy->rts_policy = 0;
+        phy->rcpi = 0xdc;
+
+        ra = (struct mtk_sta_rec_ra_info *)mtk_append_tlv(buf, &off, sizeof(buf),
+            STA_REC_RA, sizeof(*ra), &tlvnum);
+        if (ra == NULL)
+            return ENOSPC;
+        ra->legacy = htole16(RA_LEGACY_OFDM);
+        ra->rx_mcs_bitmask[0] = 0xff;
+        ra->rx_mcs_bitmask[1] = two ? 0xff : 0;
+
+        ht = (struct mtk_sta_rec_ht *)mtk_append_tlv(buf, &off, sizeof(buf),
+            STA_REC_HT, sizeof(*ht), &tlvnum);
+        if (ht == NULL)
+            return ENOSPC;
+        ht->ht_cap = htole16(0x0001 | 0x000c | 0x0020);
+
+        vhtr = (struct mtk_sta_rec_vht *)mtk_append_tlv(buf, &off, sizeof(buf),
+            STA_REC_VHT, sizeof(*vhtr), &tlvnum);
+        if (vhtr == NULL)
+            return ENOSPC;
+        vhtr->vht_cap = htole32((1u << 4) | (7u << 23));
+        vhtr->vht_rx_mcs_map = htole16(two ? 0xfff5 : 0xfffd);
+        vhtr->vht_tx_mcs_map = htole16(two ? 0xfff5 : 0xfffd);
+
+        state = (struct mtk_sta_rec_state *)mtk_append_tlv(buf, &off, sizeof(buf),
+            STA_REC_STATE, sizeof(*state), &tlvnum);
+        if (state == NULL)
+            return ENOSPC;
+        state->state = associate ? 2 : 0;
+        state->vht_opmode = (associate && vht) ? (uint8_t)(CMD_CBW_20MHZ | (two ? 0x10 : 0)) : 0;
+    }
+
+    if (!associate) {
+        size_t wstart = off;
+        wtbl = (struct mtk_sta_rec_wtbl *)mtk_append_tlv(buf, &off, sizeof(buf),
+            STA_REC_WTBL, sizeof(*wtbl), &tlvnum);
+        if (wtbl == NULL)
+            return ENOSPC;
+        wtbl->wlan_idx_lo = (uint8_t)((MWX_WTBL_STA - 1) & 0xff);
+        wtbl->wlan_idx_hi = (uint8_t)((MWX_WTBL_STA - 1) >> 8);
+        wtbl->operation = WTBL_RESET_AND_SET;
+        if (enable) {
+            struct mtk_wtbl_generic *gen;
+            struct mtk_wtbl_rx *wrx;
+            struct mtk_wtbl_hdr_trans *htr;
+            struct mtk_wtbl_ht *wht;
+            struct mtk_wtbl_vht *wvht;
+            struct mtk_wtbl_smps *smps;
+            gen = (struct mtk_wtbl_generic *)mtk_append_tlv(buf, &off, sizeof(buf),
+                WTBL_GENERIC, sizeof(*gen), &wnum);
+            if (gen == NULL)
+                return ENOSPC;
+            memcpy(gen->peer_addr, mac, 6);
+            gen->muar_idx = HW_BSSID_1;
+            gen->qos = 1;
+            wrx = (struct mtk_wtbl_rx *)mtk_append_tlv(buf, &off, sizeof(buf),
+                WTBL_RX, sizeof(*wrx), &wnum);
+            if (wrx == NULL)
+                return ENOSPC;
+            wrx->rca1 = 1; wrx->rca2 = 1; wrx->rv = 1;
+            htr = (struct mtk_wtbl_hdr_trans *)mtk_append_tlv(buf, &off, sizeof(buf),
+                WTBL_HDR_TRANS, sizeof(*htr), &wnum);
+            if (htr == NULL)
+                return ENOSPC;
+            htr->no_rx_trans = 1;
+            wht = (struct mtk_wtbl_ht *)mtk_append_tlv(buf, &off, sizeof(buf),
+                WTBL_HT, sizeof(*wht), &wnum);
+            if (wht == NULL)
+                return ENOSPC;
+            wht->ht = 1;
+            wht->ldpc = 1;
+            wht->af = vht ? 7 : 3;
+            wht->mm = 6;
+            if (vht) {
+                wvht = (struct mtk_wtbl_vht *)mtk_append_tlv(buf, &off, sizeof(buf),
+                    WTBL_VHT, sizeof(*wvht), &wnum);
+                if (wvht == NULL)
+                    return ENOSPC;
+                wvht->vht = 1;
+                wvht->ldpc = 1;
+            }
+            smps = (struct mtk_wtbl_smps *)mtk_append_tlv(buf, &off, sizeof(buf),
+                WTBL_SMPS, sizeof(*smps), &wnum);
+            if (smps == NULL)
+                return ENOSPC;
+        }
+        wtbl->tlv_num = htole16(wnum);
+        wtbl->h.len = htole16((uint16_t)(off - wstart));
+    }
+
+    hdr = (struct mtk_sta_req_hdr *)hdr_buf;
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->bss_idx = HW_BSSID_1;
+    hdr->wlan_idx_lo = (uint8_t)((MWX_WTBL_STA - 1) & 0xff);
+    hdr->wlan_idx_hi = (uint8_t)((MWX_WTBL_STA - 1) >> 8);
+    hdr->tlv_num = htole16(tlvnum);
+    hdr->is_tlv_append = 1;
+    hdr->muar_idx = HW_BSSID_1;
+    memcpy(buf, hdr_buf, sizeof(*hdr));
+    rv = mcuSendWaitStatusT(MCU_UNI_CMD_STA_REC_UPDATE, buf, off, &st, 500);
+    return rv != 0 ? rv : (st != 0 ? EIO : 0);
+}
+
+int MtkMwx::
+awdlPeerInstall(const uint8_t *mac, uint8_t channel)
+{
+    uint32_t zero[2] = {0, 0};
+    int rv;
+    char dg[160];
+
+    if (!fFwLoaded || !fDmaInited || fIc == NULL || fIc->ic_state != IEEE80211_S_RUN ||
+        !fAwdlDevActive || mac == NULL || channel == 0 ||
+        fScanActive || fBgScanActive)
+        return EIO;
+    if ((mac[0] & 1) || memcmp(mac, zero, 6) == 0 || memcmp(mac, fAwdlMac, 6) == 0)
+        return EINVAL;
+    if (fAwdlPeerInstalled && fAwdlPeerChannel == channel &&
+        memcmp(fAwdlPeerMac, mac, 6) == 0)
+        return 0;
+    if (fAwdlPeerInstalled)
+        (void)awdlPeerRemove();
+    rv = awdlPeerSendBss(mac, channel, true);
+    if (rv == 0)
+        rv = awdlPeerSendRlm(channel);
+    if (rv == 0)
+        rv = awdlPeerSendSta(mac, channel, 0);
+    if (rv == 0) {
+        rv = awdlPeerSendSta(mac, channel, 1);
+        if (rv != 0) {
+            (void)awdlPeerSendSta(mac, channel, 2);
+            (void)awdlPeerSendBss(mac, channel, false);
+        }
+    } else {
+        (void)awdlPeerSendBss(mac, channel, false);
+    }
+    if (rv == 0) {
+        memcpy(fAwdlPeerMac, mac, 6);
+        fAwdlPeerChannel = channel;
+        fAwdlPeerInstalled = true;
+        snprintf(dg, sizeof(dg), "on mac=%02x:%02x:%02x:%02x:%02x:%02x ch=%u wcid=14 rv=0",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel);
+    } else {
+        snprintf(dg, sizeof(dg), "fail mac=%02x:%02x:%02x:%02x:%02x:%02x ch=%u rv=%d",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel, rv);
+    }
+    hwProp("MtkAwdlPeer", dg);
+    return rv;
+}
+
+int MtkMwx::
+awdlPeerRemove(void)
+{
+    int r1 = 0, r2 = 0;
+    char dg[128];
+
+    if (!fAwdlPeerInstalled)
+        return 0;
+    if (fFwLoaded && fDmaInited && !fSuspended) {
+        r1 = awdlPeerSendSta(fAwdlPeerMac, fAwdlPeerChannel, 2);
+        r2 = awdlPeerSendBss(fAwdlPeerMac, fAwdlPeerChannel, false);
+    }
+    snprintf(dg, sizeof(dg), "off mac=%02x:%02x:%02x:%02x:%02x:%02x ch=%u staRv=%d bssRv=%d",
+             fAwdlPeerMac[0], fAwdlPeerMac[1], fAwdlPeerMac[2],
+             fAwdlPeerMac[3], fAwdlPeerMac[4], fAwdlPeerMac[5],
+             fAwdlPeerChannel, r1, r2);
+    hwProp("MtkAwdlPeer", dg);
+    memset(fAwdlPeerMac, 0, sizeof(fAwdlPeerMac));
+    fAwdlPeerChannel = 0;
+    fAwdlPeerInstalled = false;
+    return (r1 || r2) ? EIO : 0;
+}
+
+/* Queue one raw 802.11 frame on the data TX ring for AWDL (HW_BSSID_1).
+ * Fixed 6 Mbps OFDM, WTBL 19 (BSS entry) until peer WCID 14 setup lands. */
+int MtkMwx::
+mwxAwdlTxRaw(const uint8_t *bytes, size_t length, bool doorbell)
+{
+    const size_t kSlotBuf = 2560;
+    struct mtk_txwi_hdr *tx;
+    struct mtk_mwx_desc *d;
+    const struct ieee80211_frame *wh;
+    MwxDmaBuf *b;
+    size_t size;
+    uint32_t idx, used, v0, v1, v2, v3, v5, v6, v7, rate;
+    uint16_t pid, seq;
+    uint8_t type_raw, type, subtype, hdrlen, q_idx = 3, tx_tid = 0;
+    uint8_t fc0, fc1;
+    bool is_data, multicast;
+
+    if (bytes == NULL || !fDmaInited || fDmaTx.desc.vaddr == NULL || fTxSlots == NULL)
+        return EIO;
+    if (length < 24 || length > 2304)
+        return EINVAL;
+    size = sizeof(struct mtk_txwi_hdr) + length;
+    if (size > kSlotBuf)
+        return EINVAL;
+
+    if (fTxLock != NULL)
+        IOLockLock(fTxLock);
+    txDataReclaim();
+    used = (fDmaTx.prod + fDmaTx.count - fDmaTx.cons) % fDmaTx.count;
+    if (used >= fDmaTx.count - 2) {
+        if (fTxLock != NULL)
+            IOLockUnlock(fTxLock);
+        return EBUSY;
+    }
+    idx = fDmaTx.prod;
+    b = &fTxSlots[idx];
+    if (b->vaddr == NULL && !dmaAlloc(b, kSlotBuf, 16)) {
+        if (fTxLock != NULL)
+            IOLockUnlock(fTxLock);
+        return ENOMEM;
+    }
+    memcpy((uint8_t *)b->vaddr + sizeof(struct mtk_txwi_hdr), bytes, length);
+    wh = (const struct ieee80211_frame *)((const uint8_t *)b->vaddr + sizeof(struct mtk_txwi_hdr));
+    fc0 = wh->i_fc[0];
+    fc1 = wh->i_fc[1];
+    type_raw = fc0 & IEEE80211_FC0_TYPE_MASK;
+    type = type_raw >> IEEE80211_FC0_TYPE_SHIFT;
+    subtype = (fc0 & IEEE80211_FC0_SUBTYPE_MASK) >> IEEE80211_FC0_SUBTYPE_SHIFT;
+    is_data = (type_raw == IEEE80211_FC0_TYPE_DATA);
+    multicast = IEEE80211_IS_MULTICAST(wh->i_addr1) ? true : false;
+    hdrlen = (type_raw == IEEE80211_FC0_TYPE_CTL) ?
+             (uint8_t)sizeof(struct ieee80211_frame_min) : (uint8_t)ieee80211_get_hdrlen(wh);
+    if (hdrlen == 0 || hdrlen > length) {
+        if (fTxLock != NULL)
+            IOLockUnlock(fTxLock);
+        return EINVAL;
+    }
+    if (is_data && (fc0 & IEEE80211_FC0_SUBTYPE_MASK) == IEEE80211_FC0_SUBTYPE_QOS)
+        tx_tid = (uint8_t)(*((const uint16_t *)((const uint8_t *)wh + 24)) & 0x0f);
+    if (is_data) {
+        switch (tx_tid) {
+        case 1: case 2: q_idx = 0; break;
+        case 4: case 5: q_idx = 2; break;
+        case 6: case 7: q_idx = 3; break;
+        default: q_idx = 1; break;
+        }
+    }
+    pid = (uint16_t)(MT_PACKET_ID_FIRST + (++fTxSeq % 125));
+    const bool awdlTxsSample = (fTxSeq % 16) == 0;
+    if (awdlTxsSample)
+        pid = 0x7d; /* dedicated AWDL TXS sample PID */
+    seq = (uint16_t)(((uint32_t)bytes[22] | ((uint32_t)bytes[23] << 8)) >> 4);
+    rate = (MT_PHY_TYPE_OFDM << MT_TX_RATE_MODE_SHIFT) | 11;
+    if (is_data && !multicast) {
+        /* Unicast AWDL data: configurable rung (amtk_awdl_rate 0..10):
+         * 0..5 = OFDM 6/12/24/36/48/54 Mbps;
+         * 6 = HT 1SS MCS7 20MHz; 7 = VHT 1SS MCS8;
+         * 8/9/10 = VHT 2SS MCS5/MCS7/MCS8 20MHz (default 2 = 24 Mbps).
+         * Announcements/group data stay at robust 6 Mbps OFDM. */
+        static const uint8_t rateIdxToHw[6] = {11, 10, 9, 13, 8, 12};
+        int ridx = fAwdlRateIdx;
+        if (ridx < 0 || ridx > 10)
+            ridx = 2;
+        if (ridx <= 5) {
+            rate = (MT_PHY_TYPE_OFDM << MT_TX_RATE_MODE_SHIFT) | rateIdxToHw[ridx];
+        } else if (ridx == 6) {
+            rate = (MT_PHY_TYPE_HT << MT_TX_RATE_MODE_SHIFT) | 7;
+        } else if (ridx == 7) {
+            rate = (MT_PHY_TYPE_VHT << MT_TX_RATE_MODE_SHIFT) | 8;
+        } else if (ridx == 8) {
+            rate = (1U << MT_TX_RATE_NSS_SHIFT) |
+                   (MT_PHY_TYPE_VHT << MT_TX_RATE_MODE_SHIFT) | 5;
+        } else if (ridx == 9) {
+            rate = (1U << MT_TX_RATE_NSS_SHIFT) |
+                   (MT_PHY_TYPE_VHT << MT_TX_RATE_MODE_SHIFT) | 7;
+        } else {
+            rate = (1U << MT_TX_RATE_NSS_SHIFT) |
+                   (MT_PHY_TYPE_VHT << MT_TX_RATE_MODE_SHIFT) | 8;
+        }
+    }
+    v0 = ((uint32_t)(length + MT_TXD_SIZE) & MT_TXD0_TX_BYTES_MASK) |
+         MT_TX_TYPE_CT | MT_TXD0_Q_IDX(q_idx);
+    {
+        uint16_t tx_wcid = MWX_WTBL_RESERVED;
+        if (is_data && !multicast && fAwdlPeerInstalled &&
+            memcmp(wh->i_addr1, fAwdlPeerMac, 6) == 0)
+            tx_wcid = (uint16_t)(MWX_WTBL_STA - 1);
+        v1 = MT_TXD1_LONG_FORMAT | (tx_wcid & MT_TXD1_WLAN_IDX_MASK) |
+             MT_HDR_FORMAT_802_11 | MT_TXD1_HDR_INFO(hdrlen / 2) | MT_TXD1_TID(tx_tid);
+    }
+    if (fAwdlDevActive)
+        v1 = (v1 & ~MT_TXD1_OWN_MAC_MASK) |
+             ((1U << MT_TXD1_OWN_MAC_SHIFT) & MT_TXD1_OWN_MAC_MASK); /* HW_BSSID_1 */
+    v2 = MT_TXD2_FRAME_TYPE(type) | MT_TXD2_SUB_TYPE(subtype) |
+         MT_TXD2_FIX_RATE | MT_TXD2_HTC_VLD;
+    if (multicast)
+        v2 |= MT_TXD2_MULTICAST;
+    v3 = MT_TXD3_BA_DISABLE | MT_TXD3_SN_VALID |
+         (((uint32_t)seq & 0x0fff) << 16);
+    if (multicast || !is_data)
+        v3 |= MT_TXD3_NO_ACK;
+    v3 |= ((is_data && !multicast) ? 7u : 1u) << MT_TXD3_REM_TX_COUNT_SHIFT;
+    v5 = ((uint32_t)pid & MT_TXD5_PID);
+    if (awdlTxsSample)
+        v5 |= MT_TXD5_TX_STATUS_HOST;
+    v6 = MT_TXD6_FIXED_BW |
+         ((rate << MT_TXD6_TX_RATE_SHIFT) & MT_TXD6_TX_RATE_MASK);
+    if (is_data && !multicast &&
+        ((rate & MT_TX_RATE_MODE_MASK) >> MT_TX_RATE_MODE_SHIFT) == MT_PHY_TYPE_VHT)
+        v6 |= MT_TXD6_LDPC; /* VHT 20MHz fixed rate, matching reference */
+    v7 = MT_TXD7_TYPE(type) | MT_TXD7_SUB_TYPE(subtype);
+
+    tx = (struct mtk_txwi_hdr *)b->vaddr;
+    memset(tx, 0, sizeof(*tx));
+    tx->txwi[0] = htole32(v0);
+    tx->txwi[1] = htole32(v1);
+    tx->txwi[2] = htole32(v2);
+    tx->txwi[3] = htole32(v3);
+    tx->txwi[4] = 0;
+    tx->txwi[5] = htole32(v5);
+    tx->txwi[6] = htole32(v6);
+    tx->txwi[7] = htole32(v7);
+    tx->msdu_id[0] = htole16((uint16_t)(pid | MT_MSDU_ID_VALID));
+    tx->ptr[0].buf0 = htole32((uint32_t)(b->paddr + sizeof(struct mtk_txwi_hdr)));
+    tx->ptr[0].len0 = htole16((uint16_t)(length | MT_TXD_LEN_LAST));
+    tx->ptr[0].len1 = 0;
+    tx->ptr[0].buf1 = 0;
+    __sync_synchronize();
+
+    d = (struct mtk_mwx_desc *)fDmaTx.desc.vaddr;
+    d[idx].buf0 = (uint32_t)b->paddr;
+    d[idx].buf1 = 0;
+    d[idx].info = 0;
+    d[idx].ctrl = htole32(MT_DMA_CTL_SD_LEN0((uint32_t)sizeof(struct mtk_txwi_hdr)) |
+                          MT_DMA_CTL_LAST_SEC0);
+    __sync_synchronize();
+    fDmaTx.prod = (idx + 1) % fDmaTx.count;
+    if (doorbell)
+        regWrite(MT_TX_DATA_RING_BASE + MT_DMA_CPU_IDX, fDmaTx.prod);
+    if (fTxLock != NULL)
+        IOLockUnlock(fTxLock);
+    return 0;
+}
+
+IOReturn MtkMwx::
+transmitAwdlAnnouncement(const uint8_t *bytes, size_t length, MtkAwdl::TxKind kind,
+                         uint8_t channel, bool doorbell)
+{
+    bool allowed = false;
+    const uint8_t cur = getAwdlChannel(allowed);
+    if (!allowed || cur == 0 || cur != channel) {
+        if (kind == MtkAwdl::TxKind::Data || kind == MtkAwdl::TxKind::DataBaEligible ||
+            kind == MtkAwdl::TxKind::GroupData)
+            fAwdlTxDataFail++;
+        else
+            fAwdlTxAnnFail++;
+        return kIOReturnNotReady;
+    }
+    if (bytes == NULL || length < 24 || length > 2304)
+        return kIOReturnBadArgument;
+    if (fScanActive || fBgScanActive)
+        return kIOReturnBusy;
+    if ((kind == MtkAwdl::TxKind::Data || kind == MtkAwdl::TxKind::DataBaEligible ||
+         kind == MtkAwdl::TxKind::GroupData) && bytes != NULL && length >= 24 &&
+        !IEEE80211_IS_MULTICAST(bytes + 4)) {
+        if (!fAwdlPeerInstalled || fAwdlPeerChannel != channel ||
+            memcmp(fAwdlPeerMac, bytes + 4, 6) != 0) {
+            (void)awdlPeerInstall(bytes + 4, channel);
+        }
+    }
+    const int rv = mwxAwdlTxRaw(bytes, length, doorbell);
+    if (rv == EBUSY) {
+        fAwdlTxBusy++;
+        return kIOReturnBusy;
+    }
+    if (rv != 0) {
+        if (kind == MtkAwdl::TxKind::Data || kind == MtkAwdl::TxKind::DataBaEligible ||
+            kind == MtkAwdl::TxKind::GroupData)
+            fAwdlTxDataFail++;
+        else
+            fAwdlTxAnnFail++;
+        return kIOReturnIOError;
+    }
+    if (kind == MtkAwdl::TxKind::Data || kind == MtkAwdl::TxKind::DataBaEligible ||
+        kind == MtkAwdl::TxKind::GroupData) {
+        fAwdlTxDataOk++;
+    } else {
+        fAwdlTxAnnOk++;
+        if (kind == MtkAwdl::TxKind::Service || kind == MtkAwdl::TxKind::VerifiedService)
+            fAwdlTxSvcOk++;
+        if (kind == MtkAwdl::TxKind::VerifiedService)
+            fAwdlTxVerifiedSvcOk++;
+    }
+    return kIOReturnSuccess;
+}
+
+void MtkMwx::
+flushAwdlData()
+{
+    if (!fDmaInited || fDmaTx.desc.vaddr == NULL)
+        return;
+    if (fTxLock != NULL)
+        IOLockLock(fTxLock);
+    regWrite(MT_TX_DATA_RING_BASE + MT_DMA_CPU_IDX, fDmaTx.prod);
+    if (fTxLock != NULL)
+        IOLockUnlock(fTxLock);
+}
+
+bool MtkMwx::
+readAwdlAnnouncementCompletions(MtkAwdl::AnnouncementCompletions &counts)
+{
+    counts = {};
+    counts.offchan = false;
+    counts.offchan2g = false;
+    counts.offchanRxOpen = false;
+    counts.offchanRxBa = false;
+    counts.offchanNormalSwitch = false;
+    counts.visitsAvailable = false;
+    counts.ch149Allowed = mtkAwdlChanAllowed(fIc, 149);
+    counts.ch44Allowed = mtkAwdlChanAllowed(fIc, 44);
+    counts.ch6Allowed = mtkAwdlChanAllowed(fIc, 6);
+    counts.dwellMs = 60;
+    counts.homeMs = 250;
+    counts.sent = fAwdlTxAnnOk;
+    counts.failed = fAwdlTxAnnFail;
+    counts.serviceSent = fAwdlTxSvcOk;
+    counts.serviceFailed = fAwdlTxAnnFail;
+    counts.verifiedServiceSent = fAwdlTxVerifiedSvcOk;
+    counts.dataSent = fAwdlTxDataOk;
+    counts.dataFailed = fAwdlTxDataFail;
+    counts.dataInFlight = 0;
+    counts.unicastReportedSent = fAwdlTxDataOk;
+    counts.unicastReportedFailed = fAwdlTxDataFail;
+    counts.txRateIdx = (uint8_t)((fAwdlRateIdx >= 0 && fAwdlRateIdx <= 10) ? fAwdlRateIdx : 2);
+    counts.radioBw = mtkAwdlRadioWidth(fIc);
+    counts.awayBw = 20;
+    counts.peerBw = 20;
+    counts.peerMaxBw = mtkAwdlMaxBw();
+    counts.peerWcid = (uint16_t)(MWX_WTBL_STA - 1);
+    counts.peerWcidActive = fAwdlPeerInstalled && fAwdlDevActive && fAwdlPeerChannel != 0;
+    counts.peerChannel = counts.peerWcidActive ? fAwdlPeerChannel : 0;
+    if (counts.peerWcidActive)
+        memcpy(counts.peerMac, fAwdlPeerMac, 6);
+    counts.peerBaState = MtkAwdl::PeerBaState::Disabled;
+    counts.peerRxBaEnabled = false;
+    counts.peerTxAmsdu = false;
+    counts.peerFixedBa = false;
+    counts.heEnabled = false;
+    counts.bssHeReady = false;
+    counts.peerHeSeen = false;
+    counts.peerHeActive = false;
+    {
+        static bool diagValid = false;
+        static uint32_t dAnnOk, dAnnFail, dSvcOk, dSvcV, dDataOk, dDataFail, dBusy, dRxAct, dRxData, dRxErr;
+        static uint32_t dRxAmsdu, dRxAmsduSub;
+        static int dDev;
+        if (!diagValid || dAnnOk != fAwdlTxAnnOk || dAnnFail != fAwdlTxAnnFail ||
+            dSvcOk != fAwdlTxSvcOk || dSvcV != fAwdlTxVerifiedSvcOk || dDataOk != fAwdlTxDataOk ||
+            dDataFail != fAwdlTxDataFail || dBusy != fAwdlTxBusy ||
+            dRxAct != fAwdlRxAction || dRxData != fAwdlRxData ||
+            dRxErr != fAwdlRxErr || dDev != (fAwdlDevActive ? 1 : 0) ||
+            dRxAmsdu != fAwdlRxAmsdu || dRxAmsduSub != fAwdlRxAmsduSub) {
+            diagValid = true;
+            dAnnOk = fAwdlTxAnnOk; dAnnFail = fAwdlTxAnnFail; dSvcOk = fAwdlTxSvcOk;
+            dSvcV = fAwdlTxVerifiedSvcOk;
+            dDataOk = fAwdlTxDataOk; dDataFail = fAwdlTxDataFail; dBusy = fAwdlTxBusy;
+            dRxAct = fAwdlRxAction; dRxData = fAwdlRxData; dRxErr = fAwdlRxErr;
+            dRxAmsdu = fAwdlRxAmsdu; dRxAmsduSub = fAwdlRxAmsduSub;
+            dDev = fAwdlDevActive ? 1 : 0;
+            char dg[224];
+            snprintf(dg, sizeof(dg),
+                     "dev=%d annOk=%u svcOk=%u svcV=%u annFail=%u dataOk=%u dataFail=%u busy=%u rxAct=%u rxData=%u rxErr=%u rxDrop=%u amsdu=%u sub=%u",
+                     dDev, dAnnOk, dSvcOk, dSvcV, dAnnFail, dDataOk, dDataFail, dBusy,
+                     dRxAct, dRxData, dRxErr, fAwdlRxDropped, dRxAmsdu, dRxAmsduSub);
+            hwProp("MtkAwdlHalStats", dg);
+        }
+    }
+    return true;
+}
+
+IOReturn MtkMwx::
+setAwdlMacAddress(const uint8_t *mac, bool enable)
+{
+    if (enable && (!mac ||
+        (!mac[0] && !mac[1] && !mac[2] && !mac[3] && !mac[4] && !mac[5]) ||
+        (mac[0] & 1)))
+        return kIOReturnBadArgument;
+    if (!fFwLoaded || fIc == NULL || fIc->ic_state != IEEE80211_S_RUN) {
+        hwProp("MtkAwdlDev", "notready");
+        return kIOReturnNotReady;
+    }
+    if (!enable || (fAwdlDevActive && fAwdlPeerInstalled && mac &&
+                    memcmp(mac, fAwdlMac, 6) != 0))
+        (void)awdlPeerRemove();
+    struct {
+        struct {
+            uint8_t omac_idx, band_idx;
+            uint16_t pad;
+        } __attribute__((packed)) hdr;
+        struct {
+            uint16_t tag, len;
+            uint8_t active, pad;
+            uint8_t omac_addr[6];
+        } __attribute__((packed)) tlv;
+    } __attribute__((packed)) dev_req;
+    uint32_t st = 0;
+    int rv;
+    memset(&dev_req, 0, sizeof(dev_req));
+    dev_req.hdr.omac_idx = 1; /* HW_BSSID_1 */
+    dev_req.hdr.band_idx = 0;
+    dev_req.tlv.tag = htole16(DEV_INFO_ACTIVE);
+    dev_req.tlv.len = htole16((uint16_t)sizeof(dev_req.tlv));
+    dev_req.tlv.active = enable ? 1 : 0;
+    if (mac)
+        memcpy(dev_req.tlv.omac_addr, mac, 6);
+    rv = mcuSendWaitStatus(MCU_UNI_CMD_DEV_INFO_UPDATE, &dev_req, sizeof(dev_req), &st);
+    if (rv == 0 && st == 0) {
+        fAwdlDevActive = enable;
+        if (enable && mac) {
+            memcpy(fAwdlMac, mac, 6);
+            /* Ensure A2/A3/mcast-filtered/mcast/bcast/other-BSS drops are
+             * open for OMAC1 AWDL RX (issue #65 HomeOnly group RX). */
+            const uint32_t awdlRxBits = 0x00000020U | 0x00000040U | 0x00000080U |
+                0x00000100U | 0x00000200U | 0x00000400U | 0x00020000U;
+            regRmw(MT_WF_RFCR(0), 0, awdlRxBits);
+            regRmw(MT_WF_RFCR(1), 0, awdlRxBits);
+        } else
+            memset(fAwdlMac, 0, sizeof(fAwdlMac));
+    }
+    char dg[112];
+    snprintf(dg, sizeof(dg), "%s mac=%02x:%02x:%02x:%02x:%02x:%02x rv=%d st=0x%x active=%d",
+             enable ? "on" : "off",
+             mac ? mac[0] : 0, mac ? mac[1] : 0, mac ? mac[2] : 0,
+             mac ? mac[3] : 0, mac ? mac[4] : 0, mac ? mac[5] : 0,
+             rv, (unsigned)st, fAwdlDevActive ? 1 : 0);
+    hwProp("MtkAwdlDev", dg);
+    return (rv == 0 && st == 0) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+bool MtkMwx::
+awdlRxEnqueue(mbuf_t packet, uint8_t chan, int32_t rssi, uint8_t action)
+{
+    if (packet == NULL)
+        return false;
+    if (fAwdlRxLock == NULL) {
+        mbuf_freem(packet);
+        fAwdlRxErr++;
+        return false;
+    }
+    IOLockLock(fAwdlRxLock);
+    const uint32_t qcount = (fAwdlRxqTail + kAwdlRxQueueSize - fAwdlRxqHead) % kAwdlRxQueueSize;
+    if (qcount >= kAwdlRxQueueSize - 1) {
+        IOLockUnlock(fAwdlRxLock);
+        fAwdlRxDropped++;
+        mbuf_freem(packet);
+        return false;
+    }
+    AwdlRxItem &item = fAwdlRxQueue[fAwdlRxqTail];
+    item.packet = packet;
+    item.chan = chan;
+    item.rssi = rssi;
+    item.action = action;
+    fAwdlRxqTail = (fAwdlRxqTail + 1) % kAwdlRxQueueSize;
+    IOLockUnlock(fAwdlRxLock);
+    return true;
+}
+
+bool MtkMwx::
+rxAwdlDispatch(const uint8_t *fr, uint32_t flen, uint8_t chan, int32_t rssi_dbm)
+{
+    static const uint8_t awdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+    static const uint8_t actionSig[5] = {127, 0x00, 0x17, 0xf2, 8};
+    IOEthernetController *ctrl;
+    mbuf_t m;
+    bool isAction, isData;
+
+    if (!mtk_awdl_diagnostics_enabled() || fr == NULL || flen < 24)
+        return false;
+    const uint8_t fc0 = fr[0], fc1 = fr[1];
+    const uint8_t type = fc0 & IEEE80211_FC0_TYPE_MASK;
+    const uint8_t subtype = fc0 & IEEE80211_FC0_SUBTYPE_MASK;
+    isAction = (type == IEEE80211_FC0_TYPE_MGT && subtype == IEEE80211_FC0_SUBTYPE_ACTION &&
+                flen >= 24 + sizeof(actionSig) &&
+                memcmp(fr + 24, actionSig, sizeof(actionSig)) == 0);
+    isData = ((fc0 == 0x08 || fc0 == 0x88) && !(fc1 & 3) && flen >= 24 &&
+              memcmp(fr + 16, awdlBssid, sizeof(awdlBssid)) == 0);
+    if (!isAction && !isData)
+        return false;
+    ctrl = getController();
+    if (ctrl == NULL) {
+        fAwdlRxErr++;
+        return true;
+    }
+    if (rssi_dbm >= 0 || rssi_dbm <= -128) {
+        if (fRxDataRssi < 0 && fRxDataRssi > -128)
+            rssi_dbm = fRxDataRssi;
+        else
+            rssi_dbm = -60;
+    }
+    /* AWDL A-MSDU in a QoS Data MPDU (fc0=0x88, QoS A-MSDU present bit):
+     * deaggregate into plain 24-byte 802.11 Data frames with subframe
+     * DA/SA and the original AWDL BSSID/sequence, matching what the host
+     * MtkAWDLInterface::observeData() parser expects (A-MSDU bit rejected). */
+    if (isData && fc0 == 0x88 && flen >= 26 && (fr[24] & 0x80)) {
+        const uint32_t hdr = 26U + ((fc1 & IEEE80211_FC1_ORDER) ? 4U : 0U);
+        uint32_t off = hdr;
+        int subframes = 0;
+        fAwdlRxAmsdu++;
+        while (off + 14 <= flen) {
+            const uint8_t *sub = fr + off;
+            const uint32_t slen = ((uint32_t)sub[12] << 8) | (uint32_t)sub[13];
+            if (slen < 16 || off + 14 + slen > flen) {
+                fAwdlRxErr++;
+                break;
+            }
+            const uint32_t outlen = 24 + slen;
+            m = ctrl->allocatePacket((UInt32)outlen);
+            if (m == NULL) {
+                fAwdlRxErr++;
+                break;
+            }
+            if (mbuf_data(m) != NULL && mbuf_len(m) >= outlen) {
+                uint8_t *dst = (uint8_t *)mbuf_data(m);
+                memcpy(dst, fr, 24);
+                dst[0] = 0x08;
+                dst[1] = fr[1] & (uint8_t)~(0x80U | 0x47U);
+                memcpy(dst + 4, sub, 6);        /* addr1 = subframe DA */
+                memcpy(dst + 10, sub + 6, 6);   /* addr2 = subframe SA */
+                memcpy(dst + 16, fr + 16, 6);   /* addr3 = AWDL BSSID (unchanged) */
+                memcpy(dst + 22, fr + 22, 2);   /* sequence number from MPDU */
+                dst[22] &= 0xf0;                /* fragment number = 0 */
+                memcpy(dst + 24, sub + 14, slen);
+                mbuf_setdata(m, dst, outlen);
+                mbuf_pkthdr_setlen(m, outlen);
+                mbuf_setlen(m, outlen);
+            } else {
+                uint8_t hdrbuf[24];
+                memcpy(hdrbuf, fr, 24);
+                hdrbuf[0] = 0x08;
+                hdrbuf[1] = fr[1] & (uint8_t)~(0x80U | 0x47U);
+                memcpy(hdrbuf + 4, sub, 6);
+                memcpy(hdrbuf + 10, sub + 6, 6);
+                memcpy(hdrbuf + 16, fr + 16, 6);
+                memcpy(hdrbuf + 22, fr + 22, 2);
+                hdrbuf[22] &= 0xf0;
+                if (mbuf_copyback(m, 0, sizeof(hdrbuf), hdrbuf, MBUF_WAITOK) != 0 ||
+                    mbuf_copyback(m, sizeof(hdrbuf), slen, sub + 14, MBUF_WAITOK) != 0) {
+                    mbuf_freem(m);
+                    fAwdlRxErr++;
+                    break;
+                }
+                mbuf_pkthdr_setlen(m, outlen);
+            }
+            const bool queued = awdlRxEnqueue(m, chan, rssi_dbm, 0);
+            subframes++;
+            uint32_t adv = (14U + slen + 3U) & ~3U;
+            if (adv < 14U)
+                break;
+            off += adv;
+            if (queued)
+                mtkAwdlRxKick(ctrl);
+        }
+        fAwdlRxAmsduSub += (uint32_t)subframes;
+        if (subframes == 0)
+            fAwdlRxErr++;
+        return true;
+    }
+
+    m = ctrl->allocatePacket((UInt32)flen);
+    if (m == NULL) {
+        fAwdlRxErr++;
+        return true;
+    }
+    if (mbuf_data(m) != NULL && mbuf_len(m) >= flen) {
+        memcpy(mbuf_data(m), fr, flen);
+        mbuf_setdata(m, mbuf_data(m), flen);
+        mbuf_pkthdr_setlen(m, flen);
+        mbuf_setlen(m, flen);
+    } else {
+        if (mbuf_copyback(m, 0, (size_t)flen, fr, MBUF_WAITOK) != 0) {
+            mbuf_freem(m);
+            fAwdlRxErr++;
+            return true;
+        }
+        mbuf_pkthdr_setlen(m, flen);
+    }
+    if (awdlRxEnqueue(m, chan, rssi_dbm, isAction ? 1 : 0))
+        mtkAwdlRxKick(ctrl);
+    return true;
+}
+
+/* Called on the AWDL/WCL workloop (gMtkWorkloop) by the controller timer:
+ * deliver queued AWDL RX frames to MtkAWDLInterface inside the gate. */
+int MtkMwx::
+serviceAwdlRx()
+{
+    IOEthernetController *ctrl = getController();
+    if (ctrl == NULL || fAwdlRxLock == NULL)
+        return 0;
+    if (fAwdlPeerRemoveReq) {
+        fAwdlPeerRemoveReq = 0;
+        (void)awdlPeerRemove();
+    }
+    int processed = 0;
+    for (;;) {
+        AwdlRxItem item;
+        IOLockLock(fAwdlRxLock);
+        if (fAwdlRxqHead == fAwdlRxqTail) {
+            IOLockUnlock(fAwdlRxLock);
+            break;
+        }
+        item = fAwdlRxQueue[fAwdlRxqHead];
+        fAwdlRxQueue[fAwdlRxqHead].packet = NULL;
+        fAwdlRxqHead = (fAwdlRxqHead + 1) % kAwdlRxQueueSize;
+        IOLockUnlock(fAwdlRxLock);
+        if (item.packet == NULL)
+            continue;
+        if (item.action) {
+            fAwdlRxAction++;
+            mtkAwdlObserveAction(ctrl, item.packet, item.chan, item.rssi);
+        } else {
+            fAwdlRxData++;
+            mtkAwdlObserveData(ctrl, item.packet, item.chan, false, 0);
+        }
+        mbuf_freem(item.packet);
+        processed++;
+        if (processed >= 64)
+            break;
+    }
+    return processed;
+}
+#endif
 
 int MtkMwx::
 getTxNSS()
@@ -3300,6 +4590,16 @@ mtkParseTxs(const uint8_t *buf, uint32_t plen)
         fTxsPwr = w[1] & 0xff;     /* MT_TXS1_TX_POWER_DBM */
         fTxsSumTx += fTxsTxCnt;
         fTxsSumRetry += fTxsRetryCnt;
+        if (fTxsWcid == MWX_WTBL_RESERVED && fTxsPid == 0x7d) {
+            char dg[224];
+            snprintf(dg, sizeof(dg),
+                     "wcid=%u pid=0x%02x rate=0x%x fixed=%u bw=%u pwr=%u tx=%u fail=%u retry=%u w0=%08x w2=%08x w4=%08x w6=%08x",
+                     (unsigned)fTxsWcid, (unsigned)fTxsPid, (unsigned)fTxsRate,
+                     (unsigned)fTxsFixed, (unsigned)fTxsBw, (unsigned)fTxsPwr,
+                     (unsigned)fTxsTxCnt, (unsigned)fTxsFailCnt, (unsigned)fTxsRetryCnt,
+                     w[0], w[2], w[4], w[6]);
+            hwProp("MtkAwdlTxs", dg);
+        }
         {
             uint64_t bnow = mach_absolute_time();
             uint32_t bi;
@@ -3514,9 +4814,90 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
         uint8_t fc0 = fr[0];
         uint8_t type = fc0 & IEEE80211_FC0_TYPE_MASK;
         uint8_t subtype = fc0 & IEEE80211_FC0_SUBTYPE_MASK;
+        /* RX address/BSSID pre-filter (STA mode).
+         * The RFCR drop bits are kept relaxed so unicast to the current
+         * (private) MAC reaches the host even when the firmware OMAC filter
+         * is stale.  That also lets through (a) unicast to other MACs (e.g.
+         * a stale DEAUTH for the factory MAC, which net80211 accepted and
+         * tore down the private-MAC link with IEEE reason 34) and (b) data
+         * from other BSSes on the same 80MHz channel; feeding those to
+         * net80211 poisoned the TID0 RX BlockAck reorder window
+         * (wrongbss=40k, below=87k, lost=8k) and crushed TCP throughput.
+         * Drop them here before any mbuf/net80211 work. */
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+        if (mtk_awdl_diagnostics_enabled() && flen >= 24) {
+            int32_t earlyRssi = (fRxDataRssi < 0 && fRxDataRssi > -128) ? fRxDataRssi : -60;
+            uint8_t earlyChan = (uint8_t)((rxd3 >> 8) & 0xff);
+            if (earlyChan == 0)
+                earlyChan = (fCurChan > 0 && fCurChan <= IEEE80211_CHAN_MAX) ? (uint8_t)fCurChan : 0;
+            if (rxAwdlDispatch(fr, flen, earlyChan, earlyRssi))
+                return;
+        }
+#endif
+        if (fIc != NULL && type != IEEE80211_FC0_TYPE_CTL && flen >= 24) {
+            const uint8_t *a1 = fr + 4;
+            const uint8_t *a2 = fr + 10;
+            const uint8_t *my = fIc->ic_myaddr;
+            bool myValid = (my[0] | my[1] | my[2] | my[3] |
+                            my[4] | my[5]) != 0;
+            bool a1multi = IEEE80211_IS_MULTICAST(a1) != 0;
+            bool a1me = IEEE80211_ADDR_EQ(a1, my);
+            if (myValid && !a1multi && !a1me) {
+                fRxDropNotMe++;
+                return;
+            }
+            if (type == IEEE80211_FC0_TYPE_DATA &&
+                fIc->ic_state >= IEEE80211_S_AUTH) {
+                const uint8_t *bssid = NULL;
+                if (fIc->ic_bss != NULL) {
+                    const uint8_t *nb = fIc->ic_bss->ni_bssid;
+                    if ((nb[0] | nb[1] | nb[2] | nb[3] |
+                         nb[4] | nb[5]) != 0)
+                        bssid = nb;
+                }
+                if (bssid == NULL && (fIc->ic_flags & IEEE80211_F_DESBSSID)) {
+                    const uint8_t *db = fIc->ic_des_bssid;
+                    if ((db[0] | db[1] | db[2] | db[3] |
+                         db[4] | db[5]) != 0)
+                        bssid = db;
+                }
+                if (bssid != NULL && !IEEE80211_ADDR_EQ(a2, bssid)) {
+                    fRxDropOtherBss++;
+                    return;
+                }
+            }
+        }
+        if (type == IEEE80211_FC0_TYPE_MGT &&
+            subtype == IEEE80211_FC0_SUBTYPE_ASSOC_RESP) {
+            uint32_t n = flen < sizeof(fRxAssocSnap) ? flen : (uint32_t)sizeof(fRxAssocSnap);
+            fRxAssocSnapLen = flen;
+            memset(fRxAssocSnap, 0, sizeof(fRxAssocSnap));
+            memcpy(fRxAssocSnap, fr, n);
+        }
         uint8_t chan = (uint8_t)((rxd3 >> 8) & 0xff);
         bool hwdec = ((rxd1 & MT_RXD1_NORMAL_SEC_MODE_MASK) != 0) &&
                      !(rxd1 & (MT_RXD1_NORMAL_CM | MT_RXD1_NORMAL_CLM));
+        if (fIc != NULL && fIc->ic_state == IEEE80211_S_RUN) {
+            if (type == IEEE80211_FC0_TYPE_DATA) {
+                fRunDataRx++;
+                if (!fRunSnapValid) {
+                    uint32_t rn = flen < sizeof(fRunSnap) ? flen : (uint32_t)sizeof(fRunSnap);
+                    fRunSnapValid = 1;
+                    fRunSnapFc[0] = fr[0];
+                    fRunSnapFc[1] = fr[1];
+                    fRunSnapLen = flen;
+                    memcpy(fRunSnap, fr, rn);
+                }
+                if (hwdec) fRunProtRx++;
+            } else if (type == IEEE80211_FC0_TYPE_MGT) {
+                if (subtype == IEEE80211_FC0_SUBTYPE_BEACON)
+                    fRunBeaconRx++;
+                else
+                    fRunMgmtOther++;
+            } else if (type == IEEE80211_FC0_TYPE_CTL) {
+                fRunCtlRx++;
+            }
+        }
         if ((fHwDbg || fRxProtDbgAll) && type == IEEE80211_FC0_TYPE_DATA &&
             (fr[1] & IEEE80211_FC1_PROTECTED)) {
             /* MTHW diagnostics: snapshot last protected DATA frame while the
@@ -3859,6 +5240,7 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
                             (((rxd2 & (1U << 30)) == 0) ? 2 : 0));
                         fSnTrIdx++;
                     }
+                    bool advance = true;
                     if (fSnLastValid) {
                         int16_t d = (int16_t)((sn - fSnLast) & 0xfff);
                         if (d > 0x800) d -= 0x1000;
@@ -3869,11 +5251,17 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
                         else if (d > 0) {
                             fSnGap++;
                             fSnGapMiss += (uint32_t)(d - 1);
-                        } else
+                        } else {
                             fSnBack++;
+                            advance = false; /* keep newest SN: late/dup
+                                frame must not make the next in-order frame
+                                look like a huge gap (diagnostic only) */
+                        }
                     }
-                    fSnLast = sn;
-                    fSnLastValid = true;
+                    if (advance) {
+                        fSnLast = sn;
+                        fSnLastValid = true;
+                    }
                 }
                 fRxQosData++;
                 if (qtid < 8) {
@@ -3976,6 +5364,9 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
                     if (kind > 0) {
                         fRxEapol++;
                         fRxEapolKind[kind - 1]++;
+                        noteEvent("EAPOL rx k%u len=%u st=%u",
+                                  (unsigned)kind, (unsigned)(flen - hlen),
+                                  fIc != NULL ? (unsigned)fIc->ic_state : 9u);
                     }
                 }
             }
@@ -4013,6 +5404,12 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
                 }
             }
             fRxFrameRssi = rssi_dbm;
+        }
+        if (type == IEEE80211_FC0_TYPE_MGT &&
+            (subtype == IEEE80211_FC0_SUBTYPE_BEACON ||
+             subtype == IEEE80211_FC0_SUBTYPE_PROBE_RESP) &&
+            flen >= 24) {
+            rememberBssChan(fr + 10, chan);
         }
         if (fInjectRx && type == IEEE80211_FC0_TYPE_MGT &&
             (subtype == IEEE80211_FC0_SUBTYPE_BEACON ||
@@ -5264,17 +6661,15 @@ hwMacInit()
     hwProp("MtkMacInit", "probing");
     regRmw(MT_MDP_DCR1, 1536U << MT_MDP_DCR1_MAX_RX_LEN_SHIFT,
            MT_MDP_DCR1_MAX_RX_LEN_MASK);
-    /* Hardware RX A-MSDU de-aggregation / header translation offloads are
-     * DISABLED: this driver uses software CCMP decryption (no keys in the
-     * chip), so the MAC cannot parse A-MSDU subframes anyway.  With
-     * DAMSDU_EN set, the hardware still tags A-MSDU MPDUs (RXD4
+    /* Hardware RX A-MSDU de-aggregation / header translation offloads stay
+     * DISABLED: with DAMSDU_EN set the hardware tags A-MSDU MPDUs (RXD4
      * payload_format) and inserts a 2-byte gap after the 802.11 header; for
-     * some frames (payload_format=3 "first A-MSDU frame") it mis-tags /
-     * truncates the MPDU, causing 100% CCMP MIC failures on those frames
+     * some frames (payload_format=3 "first A-MSDU frame") it mis-tagged /
+     * truncated the MPDU causing 100% CCMP MIC failures on those frames
      * (~3.5% of A-MSDU MPDUs -> TCP loss collapse).  With both offloads
      * clear (matching pre-offload Linux mt7921) the MAC delivers plain
-     * 802.11 MPDUs (payload_format=0) and net80211's software CCMP +
-     * ieee80211_amsdu_decap handle A-MSDU in A-MPDU cleanly. */
+     * 802.11 MPDUs (payload_format=0) and the CCMP (hw or sw) +
+     * ieee80211_amsdu_decap path handles A-MSDU in A-MPDU cleanly. */
     regRmw(MT_MDP_DCR0, 0, MT_MDP_DCR0_DAMSDU_EN);
     regRmw(MT_MDP_DCR0, 0, MT_MDP_DCR0_RX_HDR_TRANS_EN);
     hwProp("MtkHwCrypto", fHwCrypto ? "default state=on" : "default state=off");
@@ -5403,7 +6798,19 @@ mcuUniAddDev(bool enable)
     dev_req.tlv.tag = htole16(DEV_INFO_ACTIVE);
     dev_req.tlv.len = htole16((uint16_t)sizeof(dev_req.tlv));
     dev_req.tlv.active = enable ? 1 : 0;
-    memcpy(dev_req.tlv.omac_addr, fHaveMac ? fRealMac : kMtkStubMac, 6);
+    {
+        uint8_t mac[6];
+        const uint8_t *src = (fHaveMac ? fRealMac : kMtkStubMac);
+        if (fIc != NULL) {
+            /* Ref: Arxusion/AirportMtkWlan: the vif answers to the current
+             * address (macOS private Wi-Fi address), not the factory one. */
+            src = fIc->ic_myaddr;
+        }
+        memcpy(mac, src, 6);
+        if ((mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0)
+            memcpy(mac, fHaveMac ? fRealMac : kMtkStubMac, 6);
+        memcpy(dev_req.tlv.omac_addr, mac, 6);
+    }
 
     basic_req.bss_idx = 0;
     basic_req.basic.tag = htole16(UNI_BSS_INFO_BASIC);
@@ -5985,6 +7392,13 @@ mwxTxFrame(struct ieee80211com *ic, mbuf_t m, struct ieee80211_node *ni)
     type = type_raw >> IEEE80211_FC0_TYPE_SHIFT;
     subtype = (fc0 & IEEE80211_FC0_SUBTYPE_MASK) >> IEEE80211_FC0_SUBTYPE_SHIFT;
     multicast = IEEE80211_IS_MULTICAST(wh->i_addr1) ? 1 : 0;
+    if (type == 0 && (subtype == 0 || subtype == 11)) {
+        /* Keep last AUTH/ASSOC_REQ for join diagnostics (raw 802.11). */
+        uint32_t n = flen < sizeof(fTxMgmtSnap) ? (uint32_t)flen : (uint32_t)sizeof(fTxMgmtSnap);
+        fTxMgmtSnapLen = flen;
+        memset(fTxMgmtSnap, 0, sizeof(fTxMgmtSnap));
+        memcpy(fTxMgmtSnap, wh, n);
+    }
     /* Linux mt76_connac2_mac_write_txwi uses WTBL hardware rate control for
      * unicast DATA (no FIX_RATE/HTC_VLD/BA_DISABLE); fixed-rate TX is only
      * for mgmt/ctrl/multicast/use-minrate.  We needed fixed rate during the
@@ -6008,6 +7422,8 @@ mwxTxFrame(struct ieee80211com *ic, mbuf_t m, struct ieee80211_node *ni)
             if (kind > 0) {
                 fTxEapol++;
                 fTxEapolKind[kind - 1]++;
+                noteEvent("EAPOL tx k%u len=%u", (unsigned)kind,
+                          (unsigned)flen);
             }
         }
     }
@@ -6279,6 +7695,15 @@ startTx(struct _ifnet *ifp)
                             fTxForceQidx = dp[46] - '0';
                         else if (mlen >= 47 && dp[46] >= 'a' && dp[46] <= 'd')
                             fTxForceQidx = 0x10 + (dp[46] - 'a');
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+                    } else if (mlen >= 46 && dp[12] == 0x08 && dp[13] == 0x00 &&
+                               dp[23] == 17 &&
+                               dp[36] == 0x27 && dp[37] == 0x0f &&
+                               dp[42] == 'M' && dp[43] == 'T' &&
+                               dp[44] == 'A' && dp[45] == 'P') {
+                        /* MTAP: request AWDL peer teardown (remove path test) */
+                        fAwdlPeerRemoveReq = 1;
+#endif
                     } else if (mlen >= 47 && dp[12] == 0x08 && dp[13] == 0x00 &&
                                dp[23] == 17 &&
                                dp[36] == 0x27 && dp[37] == 0x0f &&
@@ -6901,10 +8326,32 @@ mcuSetChannel(struct ieee80211com *ic, struct ieee80211_node *ni)
     req.switch_reason = CH_SWITCH_NORMAL;
     req.band_idx = 0;
     req.channel_band = IEEE80211_IS_CHAN_5GHZ(chan) ? 1 : 0;
+    if (fCurChanValid && fCurChan == req.control_ch &&
+        fCurChanCenter == req.center_ch && fCurChanBw == req.bw) {
+        /* Already programmed (e.g. the pre-AUTH channel width set by
+         * assocSetup): skip the redundant CHANNEL_SWITCH MCU command.  A
+         * 20->80MHz switch takes ~150-200ms and right after ASSOC it can
+         * drop the AP's first EAPOL M1, leading to DEAUTH reason 2 at ~3s. */
+        snprintf(dg, sizeof(dg),
+                 "ok ch=%u cc=%u bw=%u band=%u rv=0 (cached)",
+                 (unsigned)req.control_ch, (unsigned)req.center_ch,
+                 (unsigned)req.bw, (unsigned)req.channel_band);
+        hwProp("MtkChanSet", dg);
+        XYLog("%s: channel switch cached ch=%u cc=%u bw=%u band=%u\n",
+              __FUNCTION__, (unsigned)req.control_ch, (unsigned)req.center_ch,
+              (unsigned)req.bw, (unsigned)req.channel_band);
+        return 0;
+    }
     rv = mcuSendWait(MCU_EXT_CMD_CHANNEL_SWITCH, &req, sizeof(req), NULL);
     fCurChan = req.control_ch;
-    if (rv == 0)
+    if (rv == 0) {
+        fCurChanCenter = req.center_ch;
+        fCurChanBw = req.bw;
+        fCurChanValid = true;
         macSetTiming(chan);
+    } else {
+        fCurChanValid = false;
+    }
     snprintf(dg, sizeof(dg), "%s ch=%u cc=%u bw=%u band=%u rv=%d",
              rv == 0 ? "ok" : "unavailable", (unsigned)req.control_ch,
              (unsigned)req.center_ch, (unsigned)req.bw,
@@ -7311,6 +8758,9 @@ mcuStaKeyUpdate(struct ieee80211com *ic, struct ieee80211_key *k, bool add)
 
     if (add) {
         rv = mcuSendWaitStatus(MCU_UNI_CMD_STA_REC_UPDATE, buf, off, &st);
+        noteEvent("KEY add kid=%u grp=%u wcid=%u rv=%d st=0x%x",
+                  (unsigned)k->k_id, group ? 1u : 0u, (unsigned)wcid,
+                  rv, (unsigned)st);
         for (hi = 0; hi < (int)fMcuLastRspLen && hi < 12; hi++)
             snprintf(hex + hi * 2, 3, "%02x", fMcuLastRsp[hi]);
         hex[hi * 2] = '\0';
@@ -7327,6 +8777,8 @@ mcuStaKeyUpdate(struct ieee80211com *ic, struct ieee80211_key *k, bool add)
         seq = mcuSendCmd(MCU_UNI_CMD_STA_REC_UPDATE, buf, off);
         if (seq < 0)
             rv = EIO;
+        noteEvent("KEY del kid=%u grp=%u wcid=%u seq=%d",
+                  (unsigned)k->k_id, group ? 1u : 0u, (unsigned)wcid, seq);
         snprintf(dg, sizeof(dg), "%s op=del kid=%u grp=%u wcid=%u seq=%d",
                  seq >= 0 ? "ok" : "unavailable", (unsigned)k->k_id,
                  group ? 1u : 0u, (unsigned)wcid, seq);
@@ -7844,6 +9296,55 @@ handleAmpduRxStop(struct ieee80211com *ic, struct ieee80211_node *ni,
     fBaStops++;
 }
 
+/*
+ * Pre-program the association channel width from the scan node's HT/VHT
+ * capabilities before AUTH.  Previously assocSetup configured 20MHz and
+ * S_RUN issued a 20->80MHz CHANNEL_SWITCH right after ASSOC; that RLM command
+ * can take ~150-200ms and drop the AP's first EAPOL M1, so the AP DEAUTHs
+ * with reason 2 ~3s later (seen on cold boot / power-on).  Programming the
+ * final width before AUTH lets S_RUN's mcuSetChannel hit the cached-value
+ * fast path.  AssocResp negotiation still runs in net80211 afterwards and
+ * S_RUN reprogrammes if the AP negotiates a different width.
+ */
+static void
+mtkPreAssocChannelWidth(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    struct ieee80211_channel *chan;
+
+    if (ic == NULL || ni == NULL)
+        return;
+    chan = ni->ni_chan;
+    if (chan == NULL || chan == IEEE80211_CHAN_ANYC || chan->ic_freq == 0)
+        return;
+    if (!IEEE80211_IS_CHAN_5GHZ(chan))
+        return;
+    if (ieee80211_node_supports_vht(ni) &&
+        (ic->ic_flags & IEEE80211_F_VHTON) &&
+        ni->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_80MHZ &&
+        ni->ni_vht_chan1 != 0) {
+        u_int cf = ieee80211_ieee2mhz(ni->ni_vht_chan1, chan->ic_flags);
+        if (cf != 0) {
+            ni->ni_chw = IEEE80211_CHAN_WIDTH_80;
+            chan->ic_center_freq1 = (u_int16_t)cf;
+        }
+        return;
+    }
+    if (ieee80211_node_supports_ht(ni) &&
+        (ic->ic_flags & IEEE80211_F_HTON) &&
+        (ni->ni_htcaps & IEEE80211_HTCAP_CBW20_40) &&
+        (ic->ic_htcaps & IEEE80211_HTCAP_CBW20_40) &&
+        IEEE80211_IS_CHAN_HT40(chan)) {
+        uint8_t sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
+        if (sco == IEEE80211_HTOP0_SCO_SCA) {
+            ni->ni_chw = IEEE80211_CHAN_WIDTH_40;
+            chan->ic_center_freq1 = (u_int16_t)(chan->ic_freq + 10);
+        } else if (sco == IEEE80211_HTOP0_SCO_SCB) {
+            ni->ni_chw = IEEE80211_CHAN_WIDTH_40;
+            chan->ic_center_freq1 = (u_int16_t)(chan->ic_freq - 10);
+        }
+    }
+}
+
 int MtkMwx::
 assocSetup(struct ieee80211com *ic)
 {
@@ -7915,6 +9416,101 @@ assocSetup(struct ieee80211com *ic)
 }
 
 void MtkMwx::
+rememberBssChan(const uint8_t bssid[6], uint8_t chan)
+{
+    if (bssid == NULL || chan == 0 || IEEE80211_IS_MULTICAST(bssid))
+        return;
+    if ((bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) == 0)
+        return;
+    uint8_t band = (chan >= 1 && chan <= 14) ? 1 : 2;
+    uint64_t now = mach_absolute_time();
+    for (int i = 0; i < 16; i++) {
+        if (fBssChanNum[i] != 0 &&
+            memcmp(fBssChanBssid[i], bssid, 6) == 0) {
+            fBssChanNum[i] = chan;
+            fBssChanBand[i] = band;
+            fBssChanTick[i] = now;
+            return;
+        }
+    }
+    uint32_t slot = fBssChanNext++ & 15;
+    memcpy(fBssChanBssid[slot], bssid, 6);
+    fBssChanNum[slot] = chan;
+    fBssChanBand[slot] = band;
+    fBssChanTick[slot] = now;
+}
+
+bool MtkMwx::
+lookupKnownBssChan(const uint8_t bssid[6], uint8_t *chan, uint8_t *band) const
+{
+    if (bssid == NULL || chan == NULL)
+        return false;
+    uint64_t now = mach_absolute_time();
+    for (int i = 0; i < 16; i++) {
+        if (fBssChanNum[i] == 0 ||
+            memcmp(fBssChanBssid[i], bssid, 6) != 0)
+            continue;
+        if (fBssChanTick[i] == 0 ||
+            now - fBssChanTick[i] > 600000000000ULL)
+            return false;
+        *chan = fBssChanNum[i];
+        if (band != NULL)
+            *band = fBssChanBand[i] ? fBssChanBand[i] : 2;
+        return true;
+    }
+    return false;
+}
+
+bool MtkMwx::
+armJoinFastScanChannel(const uint8_t bssid[6], uint8_t chan, uint8_t band)
+{
+    if (fIc == NULL || bssid == NULL || chan == 0 || fScanTargetTried)
+        return false;
+    /* After 2 rapid fast retries the next rejoin normally falls back to a
+     * full scan.  If airportd itself took >5.5s after the last AP DEAUTH
+     * r=2 before issuing the join, the quick retry loop is no longer at
+     * fault (and the AP stale window has likely elapsed): re-enable one
+     * targeted fast scan instead of paying a ~5.5s full scan. */
+    if (fFastScanStreak >= 2) {
+        uint64_t now = mach_absolute_time();
+        if (fLastDeauthTick != 0 && now - fLastDeauthTick > 5500000000ULL)
+            fFastScanStreak = 0;
+        else
+            return false;
+    }
+    memcpy(fJoinScanBssid, bssid, 6);
+    fJoinScanChan = chan;
+    fJoinScanBand = band ? band : 2;
+    fScanFastPending = true;
+    fScanTargetTried = true;
+    fFastScanStreak++;
+    if (fIc->ic_state == IEEE80211_S_SCAN) {
+        fScanPending = true;
+        if (fScanActive)
+            fScanRestartReq = true;
+    }
+    noteEvent("SCAN arm ch=%u b=%02x%02x%02x%02x%02x%02x",
+              (unsigned)fJoinScanChan,
+              fJoinScanBssid[0], fJoinScanBssid[1], fJoinScanBssid[2],
+              fJoinScanBssid[3], fJoinScanBssid[4], fJoinScanBssid[5]);
+    return true;
+}
+
+bool MtkMwx::
+armJoinFastScan(const uint8_t bssid[6])
+{
+    if (fIc == NULL || bssid == NULL || !fLastRunValid || fLastRunChan == 0 ||
+        fScanTargetTried)
+        return false;
+    uint64_t now = mach_absolute_time();
+    if (fLastRunTick == 0 || now - fLastRunTick > 20000000000ULL)
+        return false;
+    if (!IEEE80211_ADDR_EQ(bssid, fLastRunBssid))
+        return false;
+    return armJoinFastScanChannel(bssid, fLastRunChan, fLastRunBand);
+}
+
+void MtkMwx::
 scanStartAsync(struct ieee80211com *ic)
 {
     int rs;
@@ -7938,8 +9534,11 @@ scanStartAsync(struct ieee80211com *ic)
     fScanAsyncRuns++;
     fScanPolls = 0;
     fScanStartTick = mach_absolute_time();
+    fScanIdleTick = fScanStartTick;
     fScanDoneCount = 0;
     fScanDoneEid = 0;
+    fScanTargetOnly = false;
+    fScanFastDone = false;
     fScanDoneLen = 0;
     fRxFrames = 0;
     fRxBeacons = 0;
@@ -7986,13 +9585,38 @@ scanStartAsync(struct ieee80211com *ic)
 #endif
     ic->ic_state = IEEE80211_S_SCAN;
     fInjectRx = true;
-    rs = mcuHwScan(ic);
+    rs = -1;
+    if (fScanFastPending) {
+        fScanFastPending = false;
+        if (fJoinScanChan != 0) {
+            uint8_t ch = fJoinScanChan;
+            uint8_t band = fJoinScanBand ? fJoinScanBand : 2;
+            /* First join after boot has no prior RUN/channel cache; give the
+             * single-channel dwell extra margin (150ms > 100ms beacon
+             * interval) so every co-channel ESS node (e.g. .29 and .54 on
+             * ch149) is reliably captured before WCL re-ranking. */
+            uint16_t dwell = fLastRunValid ? 120 : 150;
+            rs = mcuHwScanChans(ic, &ch, &band, 1, dwell);
+            if (rs == 0) {
+                fScanTargetOnly = true;
+                noteEvent("SCAN fast ch=%u b=%02x%02x%02x%02x%02x%02x",
+                          (unsigned)ch,
+                          fJoinScanBssid[0], fJoinScanBssid[1],
+                          fJoinScanBssid[2], fJoinScanBssid[3],
+                          fJoinScanBssid[4], fJoinScanBssid[5]);
+            }
+        }
+    }
+    if (rs != 0)
+        rs = mcuHwScan(ic);
     if (rs == 0) {
         fScanActive = true;
-        snprintf(dg, sizeof(dg), "runs=%u started seq=%u",
-                 (unsigned)fScanAsyncRuns, (unsigned)fScanSeq);
+        snprintf(dg, sizeof(dg), "runs=%u started seq=%u fast=%d ch=%u",
+                 (unsigned)fScanAsyncRuns, (unsigned)fScanSeq,
+                 fScanTargetOnly ? 1 : 0, (unsigned)fJoinScanChan);
     } else {
         fScanActive = false;
+        fScanTargetOnly = false;
         snprintf(dg, sizeof(dg), "runs=%u unavailable:send rv=%d",
                  (unsigned)fScanAsyncRuns, rs);
     }
@@ -8064,6 +9688,14 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
     }
     fInNewState = true;
     ostate = ic->ic_state;
+    {
+        const uint8_t *nb = (ic->ic_bss != NULL) ? ic->ic_bss->ni_bssid : NULL;
+        noteEvent("NS %u>%u p%u b=%02x%02x%02x%02x%02x%02x",
+                  (unsigned)ostate, (unsigned)nstate,
+                  (ic->ic_bss != NULL && ic->ic_bss->ni_port_valid) ? 1u : 0u,
+                  nb ? nb[0] : 0, nb ? nb[1] : 0, nb ? nb[2] : 0,
+                  nb ? nb[3] : 0, nb ? nb[4] : 0, nb ? nb[5] : 0);
+    }
     fNsCount++;
     fNsLastOstate = (uint32_t)ostate;
     fNsLastNstate = (uint32_t)nstate;
@@ -8082,6 +9714,15 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
     switch (nstate) {
     case IEEE80211_S_INIT:
         fNsInit++;
+        fLastRunValid = false;
+        fLastRunChan = fLastRunBand = 0;
+        fScanFastPending = false;
+        fScanRestartReq = false;
+        fScanTargetOnly = false;
+        fScanTargetTried = false;
+        fScanFastDone = false;
+        fFastScanStreak = 0;
+        fLastDeauthTick = 0;
         rv = orig != NULL ? orig(ic, nstate, arg) : 0;
         break;
     case IEEE80211_S_SCAN:
@@ -8096,36 +9737,103 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
         break;
     case IEEE80211_S_AUTH:
         fNsAuth++;
+        /* A new join from SCAN starts on a (possibly different) BSSID:
+         * allow the first stuck-port retry to try a direct on-channel AUTH
+         * (with DEAUTH to clear AP stale state) before falling back to a
+         * full SCAN. */
+        if (ostate == IEEE80211_S_SCAN) {
+            fStuckDirectTried = false;
+            fEarlyRetryCount = 0;
+            fEarlyRetryDone = false;
+        }
+        /* Firmware/hw scan resets RFCR to 0x000ce71a (DROP_OTHER_UC/TIM set).
+         * Re-apply the init relax mask before AUTH so auth/assoc responses to
+         * the current (private) MAC are not filtered out by RX address drop. */
+        regRmw(MT_WF_RFCR(0), 0, mtkRfcrRelaxMask());
+        regRmw(MT_WF_RFCR(1), 0, mtkRfcrRelaxMask());
         if (ostate != IEEE80211_S_AUTH) {
-            if (assocSetup(ic) != 0)
+            mtkPreAssocChannelWidth(ic, ic->ic_bss);
+            int asrv = assocSetup(ic);
+            if (asrv != 0) {
+                /* Transient MCU command failure (e.g. right after a scan
+                 * cancel/restart): never leave the state machine parked in
+                 * SCAN with WCL joinPending forever.  Schedule a full scan
+                 * retry instead; the WCL join stays pending. */
+                noteEvent("AUTH setup-fail rv=%d", asrv);
+                fScanFastPending = false;
+                fScanRestartReq = false;
+                fScanTargetOnly = false;
+                fScanFastDone = false;
+                fScanPending = true;
                 break;
-            /* Proactively tell the AP we are leaving before we start a new
-             * authentication.  A fast reboot leaves a stale STA entry for
-             * our MAC on the AP (it then ignores AUTH/ASSOC and we fall back
-             * to the slow ch44 BSS), and right after a reason-34 deauth the
-             * AP's 4-way handshake state can also be stale.  A DEAUTH from
-             * an unassociated STA makes the AP tear down that entry. */
+            }
+            /* Clear AP-side stale STA/key state before AUTH.  With a fast
+             * reboot the mesh node still has our private MAC's old session
+             * and rejects the new ASSOC with Disassoc reason 8 (observed
+             * 2026-12-26 10:35 boot) unless we explicitly leave first.
+             * Send DEAUTH while still on the target channel and give the
+             * mesh/backhaul 30ms to process it before the AUTH/ASSOC frames
+             * (back-to-back DEAUTH+AUTH without delay left the old session's
+             * 4-way handshake stalled for ~60s). */
             if (ic->ic_bss != NULL && ic->ic_send_mgmt != NULL &&
                 (ic->ic_bss->ni_macaddr[0] | ic->ic_bss->ni_macaddr[1] |
                  ic->ic_bss->ni_macaddr[2] | ic->ic_bss->ni_macaddr[3] |
                  ic->ic_bss->ni_macaddr[4] | ic->ic_bss->ni_macaddr[5]) != 0 &&
                 !IEEE80211_IS_MULTICAST(ic->ic_bss->ni_macaddr)) {
+                uint8_t bss[6];
+                memcpy(bss, ic->ic_bss->ni_bssid, 6);
                 (void)(*ic->ic_send_mgmt)(ic, ic->ic_bss,
                                           IEEE80211_FC0_SUBTYPE_DEAUTH,
                                           IEEE80211_REASON_AUTH_LEAVE, 0);
+                noteEvent("AUTH leave bss=%02x%02x%02x%02x%02x%02x",
+                          bss[0], bss[1], bss[2], bss[3], bss[4], bss[5]);
+                IOSleep(30);
             }
         }
         rv = orig != NULL ? orig(ic, nstate, arg) : 0;
         break;
     case IEEE80211_S_ASSOC:
         fNsAssoc++;
+        regRmw(MT_WF_RFCR(0), 0, mtkRfcrRelaxMask());
+        regRmw(MT_WF_RFCR(1), 0, mtkRfcrRelaxMask());
         rv = orig != NULL ? orig(ic, nstate, arg) : 0;
         break;
     case IEEE80211_S_RUN:
+        /* RUN: re-enable hardware DROP_OTHER_UC (bit18) after the join-time
+         * relaxed filter, while keeping all other relax bits (TIM/other-BSS/
+         * mcast/bcast and AWDL A2/A3/mcast-filtered when armed) cleared.
+         * DEV_INFO now carries the private WCL MAC (MtkMacReprog), so own
+         * unicast still passes while other clients' unicast is dropped by the
+         * MAC instead of flooding the RX ring + host pre-filter. */
+        {
+            const uint32_t setBits = 0x00040000U;
+            const uint32_t mask = setBits | mtkRfcrRelaxMask();
+            regRmw(MT_WF_RFCR(0), setBits, mask);
+            regRmw(MT_WF_RFCR(1), setBits, mask);
+        }
         fNsRun++;
         fReconnecting = false;
         fRunTick = mach_absolute_time();
+        fRunEapolBase = fRxEapol;
+        fEarlyRetryDone = false;
+        fScanFastPending = false;
+        fScanRestartReq = false;
+        fScanTargetOnly = false;
+        fScanTargetTried = false;
+        fScanFastDone = false;
+        if (ic->ic_bss != NULL && ic->ic_bss->ni_chan != NULL &&
+            ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC) {
+            int ch = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
+            if (ch > 0 && ch < 256) {
+                memcpy(fLastRunBssid, ic->ic_bss->ni_bssid, 6);
+                fLastRunChan = (uint8_t)ch;
+                fLastRunBand = IEEE80211_IS_CHAN_2GHZ(ic->ic_bss->ni_chan) ? 1 : 2;
+                fLastRunValid = true;
+                fLastRunTick = fRunTick;
+            }
+        }
         if (fMcuCoredump == 0) {
+            uint64_t cfgStart = mach_absolute_time();
             /* P5: re-assert full power after association.  OpenBSD mwx
              * sends deep-sleep off both in S_AUTH and again in S_RUN;
              * firmware can reset its PM state when the BSS becomes
@@ -8136,10 +9844,10 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
             (void)mcuSetPsProfile(0);
             /* net80211 runs ieee80211_ht_negotiate() when the AssocResp
              * arrives (ieee80211_recv_assoc_resp), i.e. AFTER assocSetup()
-             * already sent CHANNEL_SWITCH/RLM with the default 20MHz
-             * center_freq1.  Linux mac80211 updates the chanctx/channel
-             * width after (re)association; re-send the channel switch and
-             * BSS RLM now so firmware actually programs 40/80MHz. */
+             * already sent CHANNEL_SWITCH/RLM.  Since assocSetup now
+             * pre-programs the negotiated 40/80MHz width (and mcuSetChannel
+             * skips an identical cached config), this is usually a no-op;
+             * it still reprograms if the AP negotiated a different width. */
             if (ic->ic_bss != NULL && ic->ic_bss->ni_associd != 0) {
                 (void)mcuSetChannel(ic, ic->ic_bss);
                 (void)mcuUpdateBss(ic, ic->ic_bss);
@@ -8159,6 +9867,8 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
             }
             fInjectRx = oldInject;
             fPsReassert = true;
+            noteEvent("RUNcfg %ums",
+                      (unsigned)((mach_absolute_time() - cfgStart) / 1000000ULL));
         }
         rv = orig != NULL ? orig(ic, nstate, arg) : 0;
         break;
@@ -8198,6 +9908,51 @@ reportRxTxProps()
 
     if (fIc == NULL)
         return;
+    {
+        bool pv = fIc->ic_state == IEEE80211_S_RUN && fIc->ic_bss != NULL &&
+                  fIc->ic_bss->ni_port_valid;
+        if (pv)
+            fFastScanStreak = 0;
+        if (pv != fLastPortValid) {
+            noteEvent("PORT %u st=%u aid=%u", pv ? 1u : 0u,
+                      (unsigned)fIc->ic_state,
+                      (unsigned)(fIc->ic_bss != NULL ?
+                                 fIc->ic_bss->ni_associd : 0));
+            fLastPortValid = pv;
+        }
+        if (gMtkDeauthRxN != fEvtLastDeauthN) {
+            uint32_t kn = gMtkLastDeauthRawLen < 40 ?
+                          gMtkLastDeauthRawLen : 40;
+            fEvtLastDeauthN = gMtkDeauthRxN;
+            noteEvent("DEA n=%u r=%u st=%u sa=%02x%02x%02x%02x%02x%02x b=%02x%02x%02x",
+                      (unsigned)gMtkDeauthRxN, (unsigned)gMtkLastDeauthReason,
+                      (unsigned)gMtkLastDeauthState,
+                      kn > 10 ? gMtkLastDeauthRaw[10] : 0,
+                      kn > 11 ? gMtkLastDeauthRaw[11] : 0,
+                      kn > 12 ? gMtkLastDeauthRaw[12] : 0,
+                      kn > 13 ? gMtkLastDeauthRaw[13] : 0,
+                      kn > 14 ? gMtkLastDeauthRaw[14] : 0,
+                      kn > 15 ? gMtkLastDeauthRaw[15] : 0,
+                      kn > 16 ? gMtkLastDeauthRaw[16] : 0,
+                      kn > 17 ? gMtkLastDeauthRaw[17] : 0,
+                      kn > 18 ? gMtkLastDeauthRaw[18] : 0);
+        }
+        if (gMtkDisassocRxN != fEvtLastDisassocN) {
+            uint32_t kn = gMtkLastDisassocRawLen < 40 ?
+                          gMtkLastDisassocRawLen : 40;
+            fEvtLastDisassocN = gMtkDisassocRxN;
+            noteEvent("DISASSOC n=%u r=%u st=%u len=%u sa=%02x%02x%02x%02x%02x%02x",
+                      (unsigned)gMtkDisassocRxN,
+                      (unsigned)gMtkLastDisassocReason,
+                      (unsigned)gMtkLastDisassocState, (unsigned)kn,
+                      kn > 10 ? gMtkLastDisassocRaw[10] : 0,
+                      kn > 11 ? gMtkLastDisassocRaw[11] : 0,
+                      kn > 12 ? gMtkLastDisassocRaw[12] : 0,
+                      kn > 13 ? gMtkLastDisassocRaw[13] : 0,
+                      kn > 14 ? gMtkLastDisassocRaw[14] : 0,
+                      kn > 15 ? gMtkLastDisassocRaw[15] : 0);
+        }
+    }
     if ((uint32_t)fIc->ic_state != fLastStaState) {
         fLastStaState = (uint32_t)fIc->ic_state;
         hwProp("MtkStaState", ieee80211_state_name[fIc->ic_state]);
@@ -8293,6 +10048,62 @@ reportRxTxProps()
              (unsigned)fRxEapolKind[0], (unsigned)fRxEapolKind[1],
              (unsigned)fRxEapolKind[2], (unsigned)fRxEapolKind[3]);
     hwProp("MtkWpa", dg);
+    {
+        char rdbg[360];
+        int rl = 0;
+        rl += snprintf(rdbg + rl, sizeof(rdbg) - (size_t)rl,
+            "run[data=%u beacon=%u prot=%u mgmt_other=%u ctl=%u] snap[valid=%u fc=%02x%02x len=%u raw=",
+            (unsigned)fRunDataRx, (unsigned)fRunBeaconRx, (unsigned)fRunProtRx,
+            (unsigned)fRunMgmtOther, (unsigned)fRunCtlRx,
+            (unsigned)fRunSnapValid, fRunSnapFc[0], fRunSnapFc[1],
+            (unsigned)fRunSnapLen);
+        for (int ri = 0; ri < 24 && rl < (int)sizeof(rdbg) - 4; ri++)
+            rl += snprintf(rdbg + rl, sizeof(rdbg) - (size_t)rl, "%02x", fRunSnap[ri]);
+        rl += snprintf(rdbg + rl, sizeof(rdbg) - (size_t)rl,
+            "] my=%02x:%02x:%02x:%02x:%02x:%02x ac=%02x:%02x:%02x:%02x:%02x:%02x",
+            fIc->ic_myaddr[0], fIc->ic_myaddr[1], fIc->ic_myaddr[2],
+            fIc->ic_myaddr[3], fIc->ic_myaddr[4], fIc->ic_myaddr[5],
+            fIc->ic_ac.ac_enaddr[0], fIc->ic_ac.ac_enaddr[1],
+            fIc->ic_ac.ac_enaddr[2], fIc->ic_ac.ac_enaddr[3],
+            fIc->ic_ac.ac_enaddr[4], fIc->ic_ac.ac_enaddr[5]);
+        hwProp("MtkRunDbg", rdbg);
+        {
+            char jdbg[420];
+            int jl = 0;
+            jl += snprintf(jdbg + jl, sizeof(jdbg) - (size_t)jl,
+                "rfcr=%08x/%08x rsn[icpr=%u icakm=%u node[pr=%u akm=%u ciph=%u caps=%u grp=%u niflags=%08x]]",
+                (unsigned)regRead(MT_WF_RFCR(0)), (unsigned)regRead(MT_WF_RFCR(1)),
+                (unsigned)(fIc ? fIc->ic_rsnprotos : 0),
+                (unsigned)(fIc ? fIc->ic_rsnakms : 0),
+                (unsigned)(fIc && fIc->ic_bss ? fIc->ic_bss->ni_rsnprotos : 0),
+                (unsigned)(fIc && fIc->ic_bss ? fIc->ic_bss->ni_rsnakms : 0),
+                (unsigned)(fIc && fIc->ic_bss ? fIc->ic_bss->ni_rsnciphers : 0),
+                (unsigned)(fIc && fIc->ic_bss ? fIc->ic_bss->ni_rsncaps : 0),
+                (unsigned)(fIc && fIc->ic_bss ? fIc->ic_bss->ni_rsngroupcipher : 0),
+                (unsigned)(fIc && fIc->ic_bss ? fIc->ic_bss->ni_flags : 0));
+            hwProp("MtkJoinInfo", jdbg);
+        }
+        {
+            char hx[320];
+            int hl = 0;
+            hl += snprintf(hx + hl, sizeof(hx) - (size_t)hl,
+                "len=%u raw=", (unsigned)fTxMgmtSnapLen);
+            uint32_t n = fTxMgmtSnapLen < 64 ? fTxMgmtSnapLen : 64;
+            for (uint32_t i = 0; i < n && hl < (int)sizeof(hx) - 3; i++)
+                hl += snprintf(hx + hl, sizeof(hx) - (size_t)hl, "%02x", fTxMgmtSnap[i]);
+            hwProp("MtkTxMgmtSnap", hx);
+        }
+        {
+            char hx[320];
+            int hl = 0;
+            hl += snprintf(hx + hl, sizeof(hx) - (size_t)hl,
+                "len=%u raw=", (unsigned)fRxAssocSnapLen);
+            uint32_t n = fRxAssocSnapLen < 64 ? fRxAssocSnapLen : 64;
+            for (uint32_t i = 0; i < n && hl < (int)sizeof(hx) - 3; i++)
+                hl += snprintf(hx + hl, sizeof(hx) - (size_t)hl, "%02x", fRxAssocSnap[i]);
+            hwProp("MtkRxAssocSnap", hx);
+        }
+    }
     snprintf(dg, sizeof(dg),
              "frames=%u ok=%u fail=%u mgmt=%u data=%u bytes=%u lastlen=%u lastfc=%02x%02x pid=%u",
              (unsigned)fTxFrames, (unsigned)fTxOk, (unsigned)fTxFail,
@@ -8765,25 +10576,46 @@ reportRxTxProps()
                  (unsigned)fSnGapMiss, (unsigned)fSnBack);
         hwProp("MtkRxTid", dg3);
         snprintf(dg3, sizeof(dg3),
-                 "ampdu[ppdu=%u mpdu=%u avgx100=%u max=%u same=%u] "
-                 "ppdugap[<25us=%u <60us=%u <150us=%u <400us=%u >=400us=%u] "
-                 "vht80_2ss[m0..9]=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u sgi=%u "
-                 "vhtother=%u ht=%u legacy=%u amsdup=%u",
-                 (unsigned)fRxAggPpdu, (unsigned)fRxAggMpdu,
-                 (unsigned)(fRxAggPpdu ? (fRxAggMpdu * 100U / fRxAggPpdu) : 0U),
-                 (unsigned)fRxAggMax, (unsigned)fRxAggSameTs,
-                 (unsigned)fRxAggDeltaB[0], (unsigned)fRxAggDeltaB[1],
-                 (unsigned)fRxAggDeltaB[2], (unsigned)fRxAggDeltaB[3],
-                 (unsigned)fRxAggDeltaB[4],
-                 (unsigned)fRxRateVht80_2ss[0], (unsigned)fRxRateVht80_2ss[1],
-                 (unsigned)fRxRateVht80_2ss[2], (unsigned)fRxRateVht80_2ss[3],
-                 (unsigned)fRxRateVht80_2ss[4], (unsigned)fRxRateVht80_2ss[5],
-                 (unsigned)fRxRateVht80_2ss[6], (unsigned)fRxRateVht80_2ss[7],
-                 (unsigned)fRxRateVht80_2ss[8], (unsigned)fRxRateVht80_2ss[9],
-                 (unsigned)fRxRateVht80_2ssSgi, (unsigned)fRxRateVhtOther,
-                 (unsigned)fRxRateHt, (unsigned)fRxRateLegacy,
-                 (unsigned)fQosAmsduBit);
-        hwProp("MtkRxAgg", dg3);
+                 "otherbss_drop=%u notme_drop=%u rfcr_fix=%u rfcr=%08x/%08x",
+                 (unsigned)fRxDropOtherBss, (unsigned)fRxDropNotMe,
+                 (unsigned)fRxFiltFixCount,
+                 (unsigned)regRead(MT_WF_RFCR(0)),
+                 (unsigned)regRead(MT_WF_RFCR(1)));
+        hwProp("MtkRxFilter", dg3);
+        {
+            /* MT7922 MACTIME is per-MPDU on this firmware, not per-PPDU:
+             * a new timestamp therefore means a new MPDU, not a new PPDU.
+             * Gaps >=60us are the practical PPDU boundary estimate (within
+             * an A-MPDU, 4.6KB MPDUs are spaced by their ~43us airtime).
+             * Keep the legacy property name, but label fields honestly. */
+            uint32_t ppdu60 = fRxAggDeltaB[2] + fRxAggDeltaB[3] + fRxAggDeltaB[4];
+            uint32_t ppdu150 = fRxAggDeltaB[3] + fRxAggDeltaB[4];
+            snprintf(dg3, sizeof(dg3),
+                     "mpdu=%u ts_groups=%u ts_avgx100=%u ts_max=%u ts_same=%u "
+                     "ppdu60=%u mppdu60x100=%u ppdu150=%u mppdu150x100=%u "
+                     "gap[<25us=%u 25-60us=%u 60-150us=%u 150-400us=%u >=400us=%u] "
+                     "vht80_2ss[m0..9]=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u sgi=%u "
+                     "vhtother=%u ht=%u legacy=%u amsdup=%u",
+                     (unsigned)fRxAggMpdu, (unsigned)fRxAggPpdu,
+                     (unsigned)(fRxAggPpdu ? (fRxAggMpdu * 100U / fRxAggPpdu) : 0U),
+                     (unsigned)fRxAggMax, (unsigned)fRxAggSameTs,
+                     (unsigned)ppdu60,
+                     (unsigned)(ppdu60 ? (fRxAggMpdu * 100U / ppdu60) : 0U),
+                     (unsigned)ppdu150,
+                     (unsigned)(ppdu150 ? (fRxAggMpdu * 100U / ppdu150) : 0U),
+                     (unsigned)fRxAggDeltaB[0], (unsigned)fRxAggDeltaB[1],
+                     (unsigned)fRxAggDeltaB[2], (unsigned)fRxAggDeltaB[3],
+                     (unsigned)fRxAggDeltaB[4],
+                     (unsigned)fRxRateVht80_2ss[0], (unsigned)fRxRateVht80_2ss[1],
+                     (unsigned)fRxRateVht80_2ss[2], (unsigned)fRxRateVht80_2ss[3],
+                     (unsigned)fRxRateVht80_2ss[4], (unsigned)fRxRateVht80_2ss[5],
+                     (unsigned)fRxRateVht80_2ss[6], (unsigned)fRxRateVht80_2ss[7],
+                     (unsigned)fRxRateVht80_2ss[8], (unsigned)fRxRateVht80_2ss[9],
+                     (unsigned)fRxRateVht80_2ssSgi, (unsigned)fRxRateVhtOther,
+                     (unsigned)fRxRateHt, (unsigned)fRxRateLegacy,
+                     (unsigned)fQosAmsduBit);
+            hwProp("MtkRxAgg", dg3);
+        }
         snprintf(dg3, sizeof(dg3),
                  "txlat[n=%u avg_us=%llu max_us=%llu] "
                  "b[<1ms=%u <5ms=%u <20ms=%u <100ms=%u <500ms=%u >=500ms=%u]",
@@ -8938,8 +10770,9 @@ reportRxTxProps()
             }
             {
                 char h2[360];
-                snprintf(h2, sizeof(h2), "hist=%s stuck=%u run_ms=%llu", ndg,
+                snprintf(h2, sizeof(h2), "hist=%s stuck=%u early=%u run_ms=%llu", ndg,
                          (unsigned)fStuckReconnects,
+                         (unsigned)fEarlyRetryCount,
                          (unsigned long long)(fRunTick ?
                              (mach_absolute_time() - fRunTick) / 1000000ULL : 0ULL));
                 hwProp("MtkNsHist", h2);
@@ -9058,6 +10891,24 @@ reportRxTxProps()
                  (unsigned)gMtkTcpTx.win_min, (unsigned)gMtkTcpTx.win_max,
                  (unsigned)gMtkTcpTx.win_last, (unsigned)gMtkTcpTx.last_ack);
         hwProp("MtkTcpDiag", dg3);
+    }
+    if (fEvtRingIdx != fEvtPubIdx) {
+        uint32_t idx = fEvtRingIdx;
+        uint32_t from = idx > 150 ? idx - 150 : 0;
+        size_t off = 0;
+        uint32_t i;
+        for (i = from; i < idx && off + 100 < sizeof(fEvtPub); i++) {
+            const char *s = fEvtRing[i % 192];
+            size_t sl = strlen(s);
+            if (off + sl + 2 >= sizeof(fEvtPub))
+                break;
+            memcpy(fEvtPub + off, s, sl);
+            off += sl;
+            fEvtPub[off++] = '|';
+        }
+        fEvtPub[off] = '\0';
+        hwProp("MtkEvtLog", fEvtPub);
+        fEvtPubIdx = idx;
     }
 }
 
@@ -9212,6 +11063,50 @@ pollRx()
             }
         }
     }
+    /* RFCR relax watchdog: firmware scans/channel switches can restore
+     * DROP_OTHER_UC/TIM (bit18/19) behind our back, which drops unicast
+     * replies to the private MAC while beacons/multicast still arrive.
+     * Re-clear the init relax mask while joining/associated. */
+    if (fIc != NULL && fFwLoaded && fMcuCoredump == 0 &&
+        fIc->ic_state >= IEEE80211_S_AUTH) {
+        uint64_t fn = mach_absolute_time();
+        if (fRxFiltCheckTick == 0 || fn - fRxFiltCheckTick > 1000000000ULL) {
+            fRxFiltCheckTick = fn;
+            uint32_t r0 = regRead(MT_WF_RFCR(0));
+            uint32_t r1 = regRead(MT_WF_RFCR(1));
+            /* Only DROP_OTHER_UC/TIM indicate the firmware restored the
+             * scan-time filter; DROP_OTHER_BEACON (bit11) is expected in
+             * RUN and is deliberately left alone. */
+            /* Desired RUN filter: DROP_OTHER_UC=1 (hardware drop other-client
+             * unicast), all relax drop bits cleared (incl. TIM/other-BSS/mcast/
+             * bcast; + AWDL A2/A3/mcast-filtered when armed). During AUTH/ASSOC
+             * keep DROP_OTHER_UC cleared so join responses always arrive. */
+            const bool running = (fIc->ic_state == IEEE80211_S_RUN);
+            const uint32_t relax = mtkRfcrRelaxMask();
+            const uint32_t wantSet = running ? 0x00040000U : 0U;
+            const uint32_t clearBits = running ? (relax & ~0x00040000U) : (relax | 0x00040000U);
+            const uint32_t fixMask = wantSet | clearBits;
+            bool needFix = false;
+            if (r0 != 0)
+                needFix |= ((r0 & clearBits) != 0) || ((r0 & wantSet) != wantSet);
+            if (r1 != 0)
+                needFix |= ((r1 & clearBits) != 0) || ((r1 & wantSet) != wantSet);
+            if (needFix) {
+                char ag[160];
+                regRmw(MT_WF_RFCR(0), wantSet, fixMask);
+                regRmw(MT_WF_RFCR(1), wantSet, fixMask);
+                fRxFiltFixCount++;
+                snprintf(ag, sizeof(ag),
+                         "relax state=%d old=%08x/%08x now=%08x/%08x fixes=%u",
+                         (int)fIc->ic_state, (unsigned)r0, (unsigned)r1,
+                         (unsigned)regRead(MT_WF_RFCR(0)),
+                         (unsigned)regRead(MT_WF_RFCR(1)),
+                         (unsigned)fRxFiltFixCount);
+                if (fRxFiltFixCount <= 8 || (fRxFiltFixCount & 15) == 0)
+                    hwProp("MtkRxFilt", ag);
+            }
+        }
+    }
     pollIrqAck();
     {
         uint64_t pt0 = mach_absolute_time();
@@ -9256,15 +11151,30 @@ pollRx()
         hwProp("MtkCrashDiag", cg);
         XYLog("%s: firmware coredump detected: %s\n", __FUNCTION__, cg);
     }
+    if (fScanRestartReq && fScanActive && fIc != NULL) {
+        fScanRestartReq = false;
+        if (fMcuCoredump == 0)
+            (void)mcuHwScanCancel();
+        fScanActive = false;
+        fScanPolls = 0;
+        fScanStartTick = 0;
+        fScanDoneCount = 0;
+        fScanDoneEid = 0;
+        fScanPending = true;
+    }
     if (fScanActive) {
         fScanPolls++;
         if (fScanDoneCount > 0 ||
             (fScanStartTick != 0 &&
              mach_absolute_time() - fScanStartTick > 6000000000ULL)) {
             int done = fScanDoneCount > 0;
+            bool fast = fScanTargetOnly;
             char dg[180];
 
             fScanActive = false;
+            fScanTargetOnly = false;
+            fScanFastDone = fast;
+            fScanIdleTick = mach_absolute_time();
             if (fMcuCoredump == 0)
                 (void)mcuHwScanCancel();
             if (done)
@@ -9272,10 +11182,11 @@ pollRx()
             else
                 fScanAsyncTimeout++;
             snprintf(dg, sizeof(dg),
-                     "runs=%u done=%u timeout=%u iters=%u inj=%u fail=%u",
+                     "runs=%u done=%u timeout=%u iters=%u inj=%u fail=%u fast=%d",
                      (unsigned)fScanAsyncRuns, (unsigned)fScanAsyncDone,
                      (unsigned)fScanAsyncTimeout, (unsigned)fScanPolls,
-                     (unsigned)fRxInjected, (unsigned)fRxInjectFail);
+                     (unsigned)fRxInjected, (unsigned)fRxInjectFail,
+                     fast ? 1 : 0);
             hwProp("MtkScanAsync", dg);
             hwProp("MtkScanDone", done ? "ok (async)" : "unavailable:timeout");
             reportRxTxProps();
@@ -9287,6 +11198,29 @@ pollRx()
         fScanPending = false;
         scanStartAsync(fIc);
     }
+    /* Join stall watchdog: if a WCL join is pending in SCAN but no hw scan
+     * is active/pending and the state machine has been idle for >10s (the
+     * worst-case full scan is ~6s), kick a fresh scan.  This is a safety net
+     * for paths where a transition failed silently or the WCL join timer
+     * did not fire; it never runs in normal scan/auth/run flows. */
+#ifdef AIRPORT_WCL
+    if (fIc != NULL && fIc->ic_state == IEEE80211_S_SCAN &&
+        fIc->ic_des_esslen > 0 && fIc->ic_wcl_join_requested &&
+        !fScanActive && !fScanPending && !fPendingNsValid && !fInNewState &&
+        fMcuCoredump == 0 && fScanIdleTick != 0 &&
+        mach_absolute_time() - fScanIdleTick > 10000000000ULL) {
+        fScanIdleTick = mach_absolute_time();
+        fScanWatchdogCount++;
+        fScanFastPending = false;
+        fScanRestartReq = false;
+        fScanTargetOnly = false;
+        fScanFastDone = false;
+        noteEvent("SCAN wd #%u", (unsigned)fScanWatchdogCount);
+        XYLog("%s: join scan watchdog #%u, restarting scan\n", __FUNCTION__,
+              (unsigned)fScanWatchdogCount);
+        fScanPending = true;
+    }
+#endif
     /* P8: background scan while associated (net80211 ic_bgscan_start via
      * ieee80211_begin_cache_bgscan).  Beacons/probe responses received
      * during the scan are injected into net80211 in RUN state, rebuilding
@@ -9395,17 +11329,56 @@ pollRx()
      * transition now also sends a DEAUTH to clear AP-side stale state),
      * and only fall back to a full SCAN if that also stalls. */
     if (fIc != NULL && fIc->ic_state == IEEE80211_S_RUN &&
-        fIc->ic_bss != NULL && fIc->ic_bss->ni_port_valid)
+        fIc->ic_bss != NULL && fIc->ic_bss->ni_port_valid) {
         fStuckDirectTried = false;
+        fEarlyRetryCount = 0;
+        fPmWakeSession = false;
+        fEverConnected = true;
+    }
     if (fIc != NULL && fIc->ic_state == IEEE80211_S_RUN &&
         fIc->ic_bss != NULL && !fIc->ic_bss->ni_port_valid &&
         (fIc->ic_flags & IEEE80211_F_RSNON) &&
         !fScanActive && !fScanPending && !fPendingNsValid && !fInNewState &&
         fRunTick != 0 && fMcuCoredump == 0) {
         uint64_t snw = mach_absolute_time();
-        if (snw - fRunTick > 3000000000ULL &&
-            (fStuckTick == 0 || snw - fStuckTick > 3000000000ULL)) {
+        /* Early missing-M1 retry: the mesh AP often accepts our ASSOC but
+         * never starts EAPOL (no M1), then DEAUTHs reason 2 ~3.1s later;
+         * airportd only re-joins ~11s after that.  If no EAPOL arrived
+         * shortly after entering RUN, send DISASSOC+DEAUTH ourselves (the AP
+         * tears down the stale STA entry) and immediately re-AUTH/ASSOC on
+         * the same BSS.  Normal associations receive M1 within 0-50ms
+         * (occasionally ~1.1s), so 1.2s leaves margin before touching a
+         * healthy handshake.  Bounded to 2 early retries per join. */
+        bool noEapol = (fRxEapol == fRunEapolBase);
+        if (noEapol && !fPmWakeSession && !fEarlyRetryDone &&
+            fEarlyRetryCount < 2 &&
+            snw - fRunTick > 1200000000ULL) {
+            uint8_t ebss[6] = {};
+            memcpy(ebss, fIc->ic_bss->ni_bssid, 6);
+            fEarlyRetryDone = true;
+            fEarlyRetryCount++;
+            noteEvent("EARLY #%u b=%02x%02x%02x%02x%02x%02x",
+                      (unsigned)fEarlyRetryCount,
+                      ebss[0], ebss[1], ebss[2], ebss[3], ebss[4], ebss[5]);
+            if (fIc->ic_send_mgmt != NULL) {
+                (void)(*fIc->ic_send_mgmt)(fIc, fIc->ic_bss,
+                                           IEEE80211_FC0_SUBTYPE_DISASSOC,
+                                           IEEE80211_REASON_ASSOC_LEAVE, 0);
+                IOSleep(10);
+            }
+            fReconnecting = true;
+            fAuthTestDone = false;
+            fAuthTestTries = 0;
+            fAuthRetryTick = 0;
+            ieee80211_new_state(fIc, IEEE80211_S_AUTH,
+                                IEEE80211_FC0_SUBTYPE_DEAUTH);
+        } else if (snw - fRunTick > 5000000000ULL &&
+            (fStuckTick == 0 || snw - fStuckTick > 5000000000ULL)) {
             fStuckTick = snw;
+            noteEvent("STUCK #%u direct=%u state=%u",
+                      (unsigned)(fStuckReconnects + 1),
+                      fStuckDirectTried ? 1u : 0u,
+                      (unsigned)fIc->ic_state);
             fStuckReconnects++;
             fReconnecting = true;
             fAuthTestDone = false;
@@ -10289,6 +12262,12 @@ pollRx()
                  was ? "" : " (cleared)");
         hwProp("MtkBssPin", bp);
         XYLog("%s: %s\n", __FUNCTION__, bp);
+#ifdef AIRPORT_WCL
+        /* Under WCL, joins are driven by airportd's setWCL_ASSOCIATE path;
+         * startWCLJoin() overrides the requested BSSID with fBssidPin.
+         * Triggering a raw net80211 rescan here would bypass WCL's
+         * joinBSSID bookkeeping and leave 4-way/first-beacon checks stuck. */
+#else
         if (fIc != NULL && fIc->ic_state == IEEE80211_S_RUN &&
             !fInNewState && !fPendingNsValid) {
             fReconnecting = true;
@@ -10318,6 +12297,7 @@ pollRx()
                 ieee80211_new_state(fIc, IEEE80211_S_SCAN, -1);
             }
         }
+#endif
         fBssidPinBgReq = 0;
     }
     if (fIc != NULL &&
@@ -10685,6 +12665,9 @@ mcuHwScanChans(struct ieee80211com *ic, const uint8_t *chans,
         return EINVAL;
     if (dwell == 0)
         dwell = 120;
+    /* A firmware scan moves the radio off the current channel; force the
+     * next mcuSetChannel() to reprogram instead of hitting the cache. */
+    fCurChanValid = false;
     memset(&req, 0, sizeof(req));
     fScanSeq = (uint8_t)((fScanSeq + 1) & 0x7f);
     req.seq_num = fScanSeq;
@@ -10789,7 +12772,11 @@ mcuHwScanChans(struct ieee80211com *ic, const uint8_t *chans,
 int MtkMwx::
 mcuHwScan(struct ieee80211com *ic)
 {
-    return mcuHwScanChans(ic, NULL, NULL, 0, 120);
+    /* Full-channel scan uses the same 60ms per-channel dwell as bgscan
+     * (Linux MT76_CONNAC_SCAN_CHANNEL_TIME); 120ms made boot/power-on and
+     * post-deauth full scans take ~5-6s per pass.  Active probes still
+     * reach the AP within 60ms (bgscan already uses this dwell). */
+    return mcuHwScanChans(ic, NULL, NULL, 0, 60);
 }
 
 void MtkMwx::

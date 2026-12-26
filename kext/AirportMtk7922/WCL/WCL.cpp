@@ -16,6 +16,24 @@
 #include <net80211/ieee80211_priv.h>
 
 extern IOCommandGate *_fCommandGate;
+extern "C" {
+extern uint32_t gMtkLastDeauthReason, gMtkDeauthRxN, gMtkLastDeauthState;
+extern uint32_t gMtkLastDeauthRawLen;
+extern uint8_t gMtkLastDeauthRaw[40];
+}
+
+/* 2026-12-25 macOS 15 join diagnostics (MtkWclDbg IORegistry property). */
+static uint32_t gWclScanReq, gWclScanErr, gWclJoinReq, gWclJoinDeferred, gWclSelfTest;
+static uint32_t gWclAssocEvt, gWclAssocEvtOk, gWclAssocEvtFail;
+static uint32_t gWclBeaconEvt, gWclBeaconWhileJoin, gWclBeaconAfterAssoc, gWclBeaconMatch, gWclBeaconNoBss;
+static uint32_t gWclPublishBeacon, gWclPublishJoinMatch, gWclBssValidSet;
+static uint32_t gWclFirstBeaconPost, gWclLinkStatusUpPost, gWclLinkStatusDownPost;
+static uint32_t gWclFinishOk, gWclFinishFail, gWclConnectPost;
+static uint32_t gWclDeauthEvt, gWclScanDoneEvt, gWclJoinTimeoutEvt, gWclReadyEvt, gWclStoppedEvt, gWclLinkUpCalls, gWclLinkDownCalls;
+static uint32_t gWclPinOverride;
+static uint32_t gWclJoinSelCount;
+static uint8_t gWclJoinBssid[6], gWclLastBeaconBssid[6];
+static uint32_t gWclLastBeaconLen, gWclLastBeaconValid;
 
 struct AirportMtk7922SkywalkInterface::CountryUpdate {
     AirportMtk7922SkywalkInterface *interface;
@@ -158,6 +176,90 @@ IOReturn AirportMtk7922SkywalkInterface::updateWCLLinkQualityGated(
     return kIOReturnSuccess;
 }
 
+void AirportMtk7922SkywalkInterface::debugSelfTestJoin()
+{
+    ieee80211com *ic = fHalService ? fHalService->get80211Controller() : nullptr;
+    if (!ic || ic->ic_state != IEEE80211_S_SCAN || joinPending)
+        return;
+    struct ieee80211_node *ni, *best = nullptr;
+    RB_FOREACH(ni, ieee80211_tree, &ic->ic_tree) {
+        if (ni->ni_esslen != 4 || memcmp(ni->ni_essid, "Home", 4) != 0)
+            continue;
+        if (!best || (int)ni->ni_rssi > (int)best->ni_rssi)
+            best = ni;
+    }
+    if (!best) {
+        RB_FOREACH(ni, ieee80211_tree, &ic->ic_tree) {
+            if (ni->ni_esslen > 0 && (ni->ni_rsnprotos & IEEE80211_PROTO_RSN) &&
+                (!best || (int)ni->ni_rssi > (int)best->ni_rssi))
+                best = ni;
+        }
+    }
+    if (!best) {
+        publishWCLDebug("selftest-no-bss");
+        return;
+    }
+    AirportWCL::JoinRequest join = {};
+    join.lowerAuth = 1;
+    join.upperAuth = APPLE80211_AUTHTYPE_WPA2_PSK;
+    join.ssidLength = best->ni_esslen;
+    memcpy(join.ssid, best->ni_essid, best->ni_esslen > 32 ? 32 : best->ni_esslen);
+    join.keyLength = 32;
+    join.keyCipher = 6;
+    join.keyIndex = 0;
+    memset(join.key, 0x33, sizeof(join.key));
+    static const uint8_t rsn[] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+        0x00, 0x00 };
+    join.rsnLength = sizeof(rsn);
+    memcpy(join.rsn, rsn, sizeof(rsn));
+    memcpy(join.bssid, best->ni_bssid, 6);
+    gWclSelfTest++;
+    publishWCLDebug("selftest-join-begin");
+    IOReturn rv = startWCLJoin(join);
+    publishWCLDebug(rv == kIOReturnSuccess ? "selftest-join-ok" : "selftest-join-err");
+}
+
+void AirportMtk7922SkywalkInterface::publishWCLDebug(const char *tag)
+{
+    char b[480];
+    int l = 0;
+    l += snprintf(b + l, sizeof(b) - (size_t)l,
+        "tag=%s scanReq=%u scanErr=%u joinReq=%u defer=%u self=%u pin=%u sel=%u assoc=%u/%u/%u "
+        "beacon=%u bj=%u ba=%u bm=%u nobss=%u pub=%u pjm=%u validSet=%u "
+        "fb=%u lsu=%u lsd=%u fin=%u/%u conn=%u deauth=%u scandone=%u jto=%u "
+        "ready=%u/%u link=%u/%u",
+        tag ? tag : "-", (unsigned)gWclScanReq, (unsigned)gWclScanErr,
+        (unsigned)gWclJoinReq, (unsigned)gWclJoinDeferred, (unsigned)gWclSelfTest,
+        (unsigned)gWclPinOverride, (unsigned)gWclJoinSelCount,
+        (unsigned)gWclAssocEvt, (unsigned)gWclAssocEvtOk, (unsigned)gWclAssocEvtFail,
+        (unsigned)gWclBeaconEvt, (unsigned)gWclBeaconWhileJoin,
+        (unsigned)gWclBeaconAfterAssoc, (unsigned)gWclBeaconMatch,
+        (unsigned)gWclBeaconNoBss, (unsigned)gWclPublishBeacon,
+        (unsigned)gWclPublishJoinMatch, (unsigned)gWclBssValidSet,
+        (unsigned)gWclFirstBeaconPost, (unsigned)gWclLinkStatusUpPost,
+        (unsigned)gWclLinkStatusDownPost, (unsigned)gWclFinishOk,
+        (unsigned)gWclFinishFail, (unsigned)gWclConnectPost,
+        (unsigned)gWclDeauthEvt, (unsigned)gWclScanDoneEvt,
+        (unsigned)gWclJoinTimeoutEvt, (unsigned)gWclReadyEvt,
+        (unsigned)gWclStoppedEvt, (unsigned)gWclLinkUpCalls,
+        (unsigned)gWclLinkDownCalls);
+    l += snprintf(b + l, sizeof(b) - (size_t)l,
+        " flags[jp=%d an=%d fb=%d pa=%d bv=%d stop=%d st=%d] jb=%02x:%02x:%02x:%02x:%02x:%02x lb=%02x:%02x:%02x:%02x:%02x:%02x blen=%u bvalid=%u",
+        joinPending ? 1 : 0, assocNotified ? 1 : 0, firstBeaconNotified ? 1 : 0,
+        portAuthorized ? 1 : 0, wclBssValid ? 1 : 0, wclStopping ? 1 : 0,
+        fHalService ? (int)fHalService->get80211Controller()->ic_state : -1,
+        gWclJoinBssid[0], gWclJoinBssid[1], gWclJoinBssid[2],
+        gWclJoinBssid[3], gWclJoinBssid[4], gWclJoinBssid[5],
+        gWclLastBeaconBssid[0], gWclLastBeaconBssid[1], gWclLastBeaconBssid[2],
+        gWclLastBeaconBssid[3], gWclLastBeaconBssid[4], gWclLastBeaconBssid[5],
+        (unsigned)gWclLastBeaconLen, (unsigned)gWclLastBeaconValid);
+    if (instance) {
+        OSString *str = OSString::withCString(b);
+        if (str) { instance->setProperty("MtkWclDbg", str); str->release(); }
+    }
+}
+
 void AirportMtk7922SkywalkInterface::free()
 {
     if (joinTimer)
@@ -207,7 +309,10 @@ IOReturn AirportMtk7922SkywalkInterface::wclCommand(OSObject *, void *a0, void *
 
 IOReturn AirportMtk7922SkywalkInterface::setWCL_SCAN_REQ(apple80211ScanRequest *request)
 {
-    return _fCommandGate->runAction(wclCommand, this, nullptr, request);
+    gWclScanReq++;
+    IOReturn rv = _fCommandGate->runAction(wclCommand, this, nullptr, request);
+    if (rv != kIOReturnSuccess) gWclScanErr++;
+    return rv;
 }
 
 IOReturn AirportMtk7922SkywalkInterface::setWCL_SCAN_ABORT(void *)
@@ -333,9 +438,12 @@ void AirportMtk7922SkywalkInterface::publishWCLBeacon(const ieee80211_node *node
     metadata->ieLength = uint32_t(AirportWCL::selectWPA2TransitionMode(
         reinterpret_cast<uint8_t *>(metadata + 1), length));
     size_t messageSize = sizeof(*metadata) + metadata->ieLength;
+    gWclPublishBeacon++;
     if (assocNotified && IEEE80211_ADDR_EQ(node->ni_bssid, joinBSSID)) {
+        gWclPublishJoinMatch++;
         wclBssValid = messageSize <= sizeof(wclBssInfo);
         if (wclBssValid) {
+            gWclBssValidSet++;
             bzero(wclBssInfo, sizeof(wclBssInfo));
             memcpy(wclBssInfo, metadata, messageSize);
         }
@@ -411,22 +519,178 @@ IOReturn AirportMtk7922SkywalkInterface::accessWCLRSN(apple80211_rsn_ie_data *da
     return kIOReturnSuccess;
 }
 
+/* Automatic BSS selection for airportd/WCL joins.
+ *
+ * airportd hands us a single BSSID chosen mostly by RSSI.  On a multi-node
+ * mesh this can pick a nearby leaf whose wireless backhaul caps throughput at
+ * ~30MB/s even though a main/root BSS of the same ESS delivers 45-55MB/s.
+ * Re-rank same-SSID nodes from our net80211 scan tree: stay on the requested
+ * band/security class, give a large tie-break bonus to VHT160-class radios
+ * (SGI160 / 160MHz capability, typical of the wired/root node in this mesh),
+ * and otherwise prefer RSSI, VHT80 and UNII-3 ch>=149. */
+static int
+wclJoinNodeScore(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    if (ic == NULL || ni == NULL || ni->ni_chan == NULL ||
+        ni->ni_chan == IEEE80211_CHAN_ANYC)
+        return -100000;
+    bool is5 = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) != 0;
+    int score = (int)ni->ni_rssi;       /* 0..~95 = RSSI dBm + 100 */
+    score += is5 ? 10 : -20;
+    if (ieee80211_node_supports_vht(ni)) {
+        score += 6;
+        if (ni->ni_vhtcaps & IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_MASK)
+            score += 15;
+        if (ni->ni_vhtcaps & IEEE80211_VHTCAP_SHORT_GI_160)
+            score += 25;
+        if (ni->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_80MHZ ||
+            ni->ni_vht_chanwidth == IEEE80211_VHT_CHANWIDTH_80P80MHZ)
+            score += 4;
+    } else if (ieee80211_node_supports_ht(ni)) {
+        score += 2;
+    }
+    unsigned ch = ieee80211_chan2ieee(ic, ni->ni_chan);
+    if (is5 && ch >= 149)
+        score += 5;
+    if (ni->ni_fails)
+        score -= (int)ni->ni_fails * 3;
+    if (ni->ni_assoc_fail)
+        score -= 2;
+    return score;
+}
+
+static bool
+wclSelectBetterBss(struct ieee80211com *ic, const AirportWCL::JoinRequest &join,
+                   uint8_t selected[6], char *info, size_t infoCap,
+                   uint8_t *selChan = NULL, uint8_t *selBand = NULL,
+                   uint8_t onlyChan = 0)
+{
+    struct ieee80211_node *req = NULL, *best = NULL, *ni;
+    if (ic == NULL || selected == NULL)
+        return false;
+    RB_FOREACH(ni, ieee80211_tree, &ic->ic_tree) {
+        if (IEEE80211_ADDR_EQ(ni->ni_bssid, join.bssid)) {
+            req = ni;
+            break;
+        }
+    }
+    if (req == NULL || req->ni_chan == NULL ||
+        req->ni_chan == IEEE80211_CHAN_ANYC)
+        return false;
+    bool req5 = IEEE80211_IS_CHAN_5GHZ(req->ni_chan) != 0;
+    int reqScore = wclJoinNodeScore(ic, req);
+    int bestScore = -100000;
+    RB_FOREACH(ni, ieee80211_tree, &ic->ic_tree) {
+        if (ni->ni_esslen != join.ssidLength ||
+            (join.ssidLength &&
+             memcmp(ni->ni_essid, join.ssid, join.ssidLength) != 0))
+            continue;
+        if (ni->ni_chan == NULL || ni->ni_chan == IEEE80211_CHAN_ANYC)
+            continue;
+        if (onlyChan != 0 &&
+            ieee80211_chan2ieee(ic, ni->ni_chan) != onlyChan)
+            continue;
+        if ((IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) != 0) != req5)
+            continue;
+        if ((ni->ni_capinfo & IEEE80211_CAPINFO_PRIVACY) !=
+            (req->ni_capinfo & IEEE80211_CAPINFO_PRIVACY))
+            continue;
+        if ((ni->ni_rsnprotos & (IEEE80211_PROTO_RSN | IEEE80211_PROTO_WPA)) !=
+            (req->ni_rsnprotos & (IEEE80211_PROTO_RSN | IEEE80211_PROTO_WPA)))
+            continue;
+        int sc = wclJoinNodeScore(ic, ni);
+        if (best == NULL || sc > bestScore) {
+            best = ni;
+            bestScore = sc;
+        }
+    }
+    if (best == NULL || IEEE80211_ADDR_EQ(best->ni_bssid, join.bssid))
+        return false;
+    if (bestScore < reqScore + 6)
+        return false;
+    memcpy(selected, best->ni_bssid, 6);
+    if (selChan != NULL)
+        *selChan = (uint8_t)ieee80211_chan2ieee(ic, best->ni_chan);
+    if (selBand != NULL)
+        *selBand = IEEE80211_IS_CHAN_2GHZ(best->ni_chan) ? 1 : 2;
+    if (info != NULL && infoCap > 0) {
+        snprintf(info, infoCap,
+                 "req=%02x:%02x:%02x:%02x:%02x:%02x s=%d rssi=%u -> "
+                 "sel=%02x:%02x:%02x:%02x:%02x:%02x s=%d rssi=%u",
+                 join.bssid[0], join.bssid[1], join.bssid[2],
+                 join.bssid[3], join.bssid[4], join.bssid[5],
+                 reqScore, (unsigned)req->ni_rssi,
+                 selected[0], selected[1], selected[2],
+                 selected[3], selected[4], selected[5],
+                 bestScore, (unsigned)best->ni_rssi);
+    }
+    return true;
+}
+
 IOReturn AirportMtk7922SkywalkInterface::beginWCLJoin(apple80211AssocCandidates *request)
 {
     AirportWCL::JoinRequest join;
+    gWclJoinReq++;
     if (!AirportWCL::decodeJoin(request, 0x2cc, join)) {
+        publishWCLDebug("join-badarg");
         return kIOReturnBadArgument;
     }
-    return startWCLJoin(join);
+    IOReturn rv = startWCLJoin(join);
+    publishWCLDebug(rv == kIOReturnSuccess ? "join-start-ok" : "join-start-err");
+    return rv;
 }
 
 IOReturn AirportMtk7922SkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &join)
 {
+    uint8_t reqBss[6];
+    memcpy(reqBss, join.bssid, 6);
     auto auth = AirportWCL::classifyLegacyAuth(join);
     bool personal = auth == AirportWCL::LegacyAuth::Personal;
     bool enterprise = auth == AirportWCL::LegacyAuth::Enterprise;
     bool supported = auth != AirportWCL::LegacyAuth::Invalid;
     ieee80211com *ic = fHalService->get80211Controller();
+    bool wclReselected = false;
+    uint8_t wclSelChan = 0, wclSelBand = 0;
+    {
+        /* Diagnostic MTBP pin: apply it to airportd/WCL join requests too,
+         * so net80211, WCL joinBSSID and the 4-way handshake all agree on
+         * the pinned BSS. */
+        MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+        uint8_t pin[6] = {};
+        if (mx != NULL)
+            mx->getBssidPin(pin);
+        if ((pin[0] | pin[1] | pin[2] | pin[3] | pin[4] | pin[5]) != 0 &&
+            memcmp(pin, join.bssid, 6) != 0) {
+            memcpy(join.bssid, pin, 6);
+            gWclPinOverride++;
+        } else if ((pin[0] | pin[1] | pin[2] | pin[3] | pin[4] | pin[5]) == 0) {
+            uint8_t sel[6];
+            char info[192] = {};
+            if (wclSelectBetterBss(ic, join, sel, info, sizeof(info),
+                                   &wclSelChan, &wclSelBand) &&
+                memcmp(sel, join.bssid, 6) != 0) {
+                memcpy(join.bssid, sel, 6);
+                wclReselected = true;
+                gWclJoinSelCount++;
+                if (instance != NULL) {
+                    OSString *str = OSString::withCString(info);
+                    if (str) {
+                        instance->setProperty("MtkWclJoinSel", str);
+                        str->release();
+                    }
+                }
+            }
+        }
+    }
+    memcpy(gWclJoinBssid, join.bssid, 6);
+    {
+        MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+        if (mx != NULL)
+            mx->noteEvent("WCLjoin req=%02x%02x%02x%02x%02x%02x sel=%02x%02x%02x%02x%02x%02x",
+                          reqBss[0], reqBss[1], reqBss[2], reqBss[3], reqBss[4], reqBss[5],
+                          join.bssid[0], join.bssid[1], join.bssid[2],
+                          join.bssid[3], join.bssid[4], join.bssid[5]);
+    }
     // Applying a private MAC restarts firmware asynchronously. WCL can issue
     // the association before that restart has completed; keep one request
     // until the HAL reports READY rather than making the user retry it.
@@ -437,6 +701,8 @@ IOReturn AirportMtk7922SkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &j
         explicit_bzero(&join, sizeof(join));
         joinDeferred = joinPending = true;
         joinTimer->setTimeoutMS(30000);
+        gWclJoinDeferred++;
+        publishWCLDebug("join-deferred");
         return kIOReturnSuccess;
     }
     if (!supported || !(ic->ic_if.if_flags & IFF_RUNNING) || joinPending || scanPending) {
@@ -520,12 +786,64 @@ IOReturn AirportMtk7922SkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &j
     explicit_bzero(&join, sizeof(join));
     wclBssValid = false;
     joinPending = true;
+    wclLastAssocTick = 0;
     assocNotified = firstBeaconNotified = portAuthorized = false;
     wclAssociatedBeacons = 0;
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
     disassocIsVoluntary = false;
     joinTimer->setTimeoutMS(30000);
-    if (ic->ic_state != IEEE80211_S_SCAN && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
+    {
+        /* Power-toggle reconnect: the AP deauths 3s after the first assoc
+         * and airportd immediately re-joins the same BSSID.  If we were
+         * just running on that BSS, scan only its known channel instead of
+         * spending ~6s scanning all channels; net80211 falls back to a full
+         * scan if the target is not found. */
+        MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+        if (mx != NULL) {
+            if (wclReselected && wclSelChan != 0) {
+                (void)mx->armJoinFastScanChannel(joinBSSID, wclSelChan,
+                                                 wclSelBand);
+            } else if (!mx->armJoinFastScan(joinBSSID)) {
+                /* Cold boot / first join: the requested BSS is in the scan
+                 * tree from airportd's initial scan, but no prior RUN exists
+                 * to derive its channel from.  Fast-scan just the requested
+                 * BSS's channel (neighbors of the same ESS on that channel,
+                 * e.g. .54 on ch149, are discovered in the same dwell) so the
+                 * join scan takes ~0.3s instead of a ~2.8s full scan. */
+                uint8_t rc = 0, rb = 0;
+                struct ieee80211_node *rni;
+                /* airportd's join candidate usually carries the BSS channel
+                 * spec (same channel | 0xd000/0x1000 encoding we publish in
+                 * beacon metadata); this survives the net80211 INIT/tree
+                 * clear at boot MAC reconfig where the scan tree is empty. */
+                uint16_t cs = join.channelSpec;
+                uint8_t csCh = (uint8_t)(cs & 0x0fff);
+                if (csCh >= 1 && csCh <= 196) {
+                    rc = csCh;
+                    rb = (((cs & 0xf000) == 0xd000) || csCh > 14) ? 2 : 1;
+                }
+                if (rc == 0 &&
+                    !mx->lookupKnownBssChan(joinBSSID, &rc, &rb)) {
+                    RB_FOREACH(rni, ieee80211_tree, &ic->ic_tree) {
+                        if (IEEE80211_ADDR_EQ(rni->ni_bssid, joinBSSID) &&
+                            rni->ni_chan != NULL &&
+                            rni->ni_chan != IEEE80211_CHAN_ANYC) {
+                            rc = (uint8_t)ieee80211_chan2ieee(ic, rni->ni_chan);
+                            rb = IEEE80211_IS_CHAN_2GHZ(rni->ni_chan) ? 1 : 2;
+                            break;
+                        }
+                    }
+                }
+                if (rc != 0)
+                    (void)mx->armJoinFastScanChannel(joinBSSID, rc, rb);
+            }
+        }
+    }
+    /* Always notify the SCAN state on join: when leaveWCLNetwork's discovery
+     * scan ended via the early-return path above, ic_state is already SCAN
+     * without an active hw scan; handleNewState(S_SCAN) is what sets
+     * fScanPending and starts the fresh (targeted) scan for this join. */
+    if (ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
         joinPending = false;
         joinTimer->cancelTimeout();
         ic->ic_wcl_join_requested = false;
@@ -566,6 +884,26 @@ void AirportMtk7922SkywalkInterface::finishWCLJoin(uint16_t status, uint16_t rea
     joinDeferred = false;
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     joinTimer->cancelTimeout();
+    if (status == 0) {
+        gWclFinishOk++;
+        wclLastAssocTick = mach_absolute_time();
+    } else {
+        gWclFinishFail++;
+    }
+    gWclConnectPost++;
+    {
+        MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+        if (mx != NULL)
+            mx->noteEvent("WCLfin st=%u r=%u b=%02x%02x%02x%02x%02x%02x",
+                          (unsigned)status, (unsigned)reason,
+                          joinBSSID[0], joinBSSID[1], joinBSSID[2],
+                          joinBSSID[3], joinBSSID[4], joinBSSID[5]);
+    }
+    publishWCLDebug(status == 0 ? "finish-ok" : "finish-fail");
+#if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
+    if (instance && instance->getAwdlInterface())
+        instance->enableVirtualInterface(instance->getAwdlInterface());
+#endif
     instance->postMessage(this, AirportWCL::ConnectComplete, &event, sizeof(event), true);
     if (status) {
         portAuthorized = false;
@@ -582,6 +920,7 @@ void AirportMtk7922SkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEven
 {
     auto self = OSDynamicCast(AirportMtk7922SkywalkInterface, owner);
     if (self && !self->wclStopping) {
+        gWclJoinTimeoutEvt++;
         self->finishWCLJoin(1, 1004, kIOReturnTimeout);
         self->leaveWCLNetwork();
     }
@@ -601,6 +940,78 @@ IOReturn AirportMtk7922SkywalkInterface::leaveWCLNetwork()
     wclBssValid = false;
     disassocIsVoluntary = true;
     ic->ic_deauth_reason = IEEE80211_REASON_AUTH_LEAVE;
+    /* Tell the AP we are leaving while still associated (RUN) and before
+     * ieee80211_disable_rsn()/PSK cleanup or the deferred S_SCAN transition.
+     * airportd calls leave-network before power-off; previously the RUN->SCAN
+     * transition sent no management frame, so the mesh AP kept our STA/key
+     * session and stalled the next 4-way handshake for ~60s (and after power
+     * toggle kept sending DEAUTH reason 2 for several reassociations).
+     * Send DISASSOC + DEAUTH like net80211's S_INIT leave path, with short
+     * TX flush delays while DMA is still active. */
+    if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bss != NULL &&
+        ic->ic_send_mgmt != NULL) {
+        uint8_t lbss[6];
+        memcpy(lbss, ic->ic_bss->ni_bssid, 6);
+        MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+        if (mx != NULL) {
+            mx->markWclLeave();
+            uint32_t txs0 = mx->txsCount();
+            uint32_t mgmt0 = mx->txMgmtCount();
+            uint32_t fail0 = mx->txFailCount();
+            uint32_t err0 = mx->txsErrCount();
+            (void)(*ic->ic_send_mgmt)(ic, ic->ic_bss,
+                                      IEEE80211_FC0_SUBTYPE_DISASSOC,
+                                      IEEE80211_REASON_ASSOC_LEAVE, 0);
+            mx->waitLeaveTx("WCLleave dis", 60, txs0, mgmt0, fail0, err0);
+            /* If the AP just sent DEAUTH r=2, it already removed our STA
+             * entry: a follow-up DEAUTH from us is not ACKed/TXS (observed
+             * txs+0/1 64ms + retry 85ms every reconnect cycle), while the
+             * DISASSOC still completes TXS in ~1ms.  Skip the redundant
+             * DEAUTH/dea2 waits for AP-initiated leaves; keep DISASSOC+DEAUTH
+             * for voluntary power-off where both get TXS 1/1 in ~1ms. */
+            bool apDeauth = wclLastDeauthEvtTick != 0 &&
+                mach_absolute_time() - wclLastDeauthEvtTick < 3000000000ULL;
+            if (apDeauth) {
+                mx->noteEvent("WCLleave dea-skip ap");
+            } else {
+                IOSleep(10);
+                uint32_t txs1 = mx->txsCount();
+                uint32_t mgmt1 = mx->txMgmtCount();
+                uint32_t fail1 = mx->txFailCount();
+                uint32_t err1 = mx->txsErrCount();
+                (void)(*ic->ic_send_mgmt)(ic, ic->ic_bss,
+                                          IEEE80211_FC0_SUBTYPE_DEAUTH,
+                                          IEEE80211_REASON_AUTH_LEAVE, 0);
+                mx->waitLeaveTx("WCLleave dea", 60, txs1, mgmt1, fail1, err1);
+                if (mx->txsCount() == txs1) {
+                    /* DEAUTH did not complete TXS: send it again (the AP
+                     * needs this DEAUTH to tear down the stale STA/key
+                     * session). */
+                    uint32_t txs2 = mx->txsCount();
+                    uint32_t mgmt2 = mx->txMgmtCount();
+                    uint32_t fail2 = mx->txFailCount();
+                    uint32_t err2 = mx->txsErrCount();
+                    (void)(*ic->ic_send_mgmt)(ic, ic->ic_bss,
+                                              IEEE80211_FC0_SUBTYPE_DEAUTH,
+                                              IEEE80211_REASON_AUTH_LEAVE, 0);
+                    mx->waitLeaveTx("WCLleave dea2", 80, txs2, mgmt2, fail2,
+                                    err2);
+                }
+            }
+            mx->noteEvent("WCLleave bss=%02x%02x%02x%02x%02x%02x",
+                          lbss[0], lbss[1], lbss[2],
+                          lbss[3], lbss[4], lbss[5]);
+        } else {
+            (void)(*ic->ic_send_mgmt)(ic, ic->ic_bss,
+                                      IEEE80211_FC0_SUBTYPE_DISASSOC,
+                                      IEEE80211_REASON_ASSOC_LEAVE, 0);
+            IOSleep(10);
+            (void)(*ic->ic_send_mgmt)(ic, ic->ic_bss,
+                                      IEEE80211_FC0_SUBTYPE_DEAUTH,
+                                      IEEE80211_REASON_AUTH_LEAVE, 0);
+            IOSleep(30);
+        }
+    }
     if (ic->ic_state > IEEE80211_S_SCAN)
         ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
     ieee80211_disable_rsn(ic);
@@ -625,7 +1036,11 @@ void AirportMtk7922SkywalkInterface::handleWCLLink(bool up)
 {
     if (wclStopping)
         return;
+    if (up) gWclLinkUpCalls++; else gWclLinkDownCalls++;
     portAuthorized = up;
+    if (up)
+        wclLastDeauthEvtTick = 0;
+    publishWCLDebug(up ? "wcl-link-up" : "wcl-link-down");
     if (!up && wclLinkIndicated) {
         AirportWCL::LinkStatusEvent event = {};
         memcpy(event.bssid, joinBSSID, sizeof(event.bssid));
@@ -636,6 +1051,13 @@ void AirportMtk7922SkywalkInterface::handleWCLLink(bool up)
     }
     if (up && joinPending && firstBeaconNotified)
         finishWCLJoin(0, 0, kIOReturnSuccess);
+    {
+        MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+        if (mx != NULL)
+            mx->noteEvent("WCLlink up=%u jp=%u fb=%u",
+                          up ? 1u : 0u, joinPending ? 1u : 0u,
+                          firstBeaconNotified ? 1u : 0u);
+    }
     updateWCLLinkQuality(true);
 }
 
@@ -669,6 +1091,8 @@ void AirportMtk7922SkywalkInterface::handleWCLEvent(int code, void *data)
         case IEEE80211_EVT_DRIVER_READY:
         case IEEE80211_EVT_DRIVER_STOPPED: {
             bool ready = code == IEEE80211_EVT_DRIVER_READY;
+            if (ready) gWclReadyEvt++; else gWclStoppedEvt++;
+            publishWCLDebug(ready ? "driver-ready" : "driver-stopped");
             if (!ready) {
                 finishWCLScan(ic->ic_wcl_mac_reconfig ? kIOReturnAborted : kIOReturnOffline);
                 finishWCLJoin(1, 0, kIOReturnOffline);
@@ -704,6 +1128,18 @@ void AirportMtk7922SkywalkInterface::handleWCLEvent(int code, void *data)
             auto beacon = static_cast<ieee80211_beacon_event *>(data);
             if (!beacon)
                 break;
+            gWclBeaconEvt++;
+            if (joinPending || assocNotified) {
+                memcpy(gWclLastBeaconBssid, beacon->node->ni_bssid, 6);
+                gWclLastBeaconLen = (uint32_t)beacon->length;
+                gWclLastBeaconValid = AirportWCL::validIEs(beacon->ies, beacon->length) ? 1 : 0;
+                if (joinPending) gWclBeaconWhileJoin++;
+                if (assocNotified) gWclBeaconAfterAssoc++;
+                if (IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID)) gWclBeaconMatch++;
+                if (joinPending && assocNotified && !firstBeaconNotified &&
+                    IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID))
+                    publishWCLDebug("beacon-join");
+            }
             // Retain the actual associated beacon, including its advancing TSF.
             // WCL polls BEACON_INFO to distinguish fresh reception from a stale BSS.
             if (assocNotified && (joinPending || portAuthorized) &&
@@ -748,22 +1184,40 @@ void AirportMtk7922SkywalkInterface::handleWCLEvent(int code, void *data)
                 IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID)) {
                 AirportWCL::FirstBeaconEvent event = {};
                 memcpy(event.peer.bssid, joinBSSID, 6);
-                if (!wclBssValid)
+                if (!wclBssValid) {
+                    gWclBeaconNoBss++;
+                    publishWCLDebug("beacon-no-bss");
                     break;
+                }
                 firstBeaconNotified = true;
                 AirportWCL::LinkStatusEvent link = {};
                 memcpy(link.bssid, joinBSSID, sizeof(link.bssid));
                 link.up = 1;
                 link.reason = 255;
                 wclLinkIndicated = true;
+                gWclLinkStatusUpPost++;
+                gWclFirstBeaconPost++;
+                {
+                    MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+                    if (mx != NULL)
+                        mx->noteEvent("WCLfb b=%02x%02x%02x%02x%02x%02x",
+                                      joinBSSID[0], joinBSSID[1], joinBSSID[2],
+                                      joinBSSID[3], joinBSSID[4], joinBSSID[5]);
+                }
+                publishWCLDebug("first-beacon");
                 instance->postMessage(this, AirportWCL::LinkStatus, &link, sizeof(link), true);
                 instance->postMessage(this, AirportWCL::FirstBeacon, &event, sizeof(event), true);
-                if (portAuthorized)
-                    finishWCLJoin(0, 0, kIOReturnSuccess);
+                /* Ref: Arxusion/AirportMtkWlan WCL.cpp: WCL's supplicant
+                 * (eapolclient) starts the EAP/4-way exchange only after the
+                 * framework observes link-up; waiting for portAuthorized
+                 * deadlocks the join (4-way never starts, join times out).
+                 * Complete the WCL join (ConnectComplete) right here. */
+                finishWCLJoin(0, 0, kIOReturnSuccess);
             }
             break;
         }
         case IEEE80211_EVT_SCAN_DONE:
+            gWclScanDoneEvt++;
             if (scanPending) {
                 if (scanSkipCompletion)
                     scanSkipCompletion = false;
@@ -772,20 +1226,134 @@ void AirportMtk7922SkywalkInterface::handleWCLEvent(int code, void *data)
                     scanSource->setTimeoutMS(0);
                 }
             }
+            /* First join can happen before the scan tree contains every node
+             * of the ESS (airportd chooses .29 by RSSI, while the fast node
+             * .54 appears only in the join-triggered scan).  SCAN_DONE is
+             * dispatched at the start of net80211's end-scan before it calls
+             * ieee80211_node_choose_bss(), so re-rank here and update the
+             * target BSSID/DESBSSID before AUTH is selected. */
+            {
+            uint8_t pinNow[6] = {};
+            {
+                MtkMwx *mxp = OSDynamicCast(MtkMwx, fHalService);
+                if (mxp != NULL)
+                    mxp->getBssidPin(pinNow);
+            }
+            bool pinnedNow = (pinNow[0] | pinNow[1] | pinNow[2] |
+                              pinNow[3] | pinNow[4] | pinNow[5]) != 0;
+            /* After a single-channel fast scan only that channel has fresh
+             * beacons; restrict re-ranking to it so an old node on another
+             * channel (e.g. .53 ch44) cannot pull the join away from the
+             * freshly scanned target's channel (e.g. boot join .29 ch149
+             * discovering .54 on ch149). */
+            MtkMwx *mxFast = OSDynamicCast(MtkMwx, fHalService);
+            uint8_t fastCh = mxFast != NULL ? mxFast->joinFastScanChan() : 0;
+            if (!pinnedNow && joinPending && !assocNotified &&
+                ic->ic_state == IEEE80211_S_SCAN &&
+                ic->ic_des_esslen > 0) {
+                AirportWCL::JoinRequest cur = {};
+                uint32_t sl = ic->ic_des_esslen;
+                if (sl > sizeof(cur.ssid))
+                    sl = sizeof(cur.ssid);
+                memcpy(cur.bssid, joinBSSID, 6);
+                cur.ssidLength = sl;
+                memcpy(cur.ssid, ic->ic_des_essid, sl);
+                uint8_t sel[6];
+                char info[192] = {};
+                if (wclSelectBetterBss(ic, cur, sel, info, sizeof(info),
+                                       NULL, NULL, fastCh) &&
+                    !IEEE80211_ADDR_EQ(sel, joinBSSID)) {
+                    memcpy(joinBSSID, sel, 6);
+                    memcpy(gWclJoinBssid, sel, 6);
+                    memcpy(ic->ic_des_bssid, sel, 6);
+                    ic->ic_flags |= IEEE80211_F_DESBSSID;
+                    gWclJoinSelCount++;
+                    {
+                        MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+                        if (mx != NULL)
+                            mx->noteEvent("WCLresel sel=%02x%02x%02x%02x%02x%02x",
+                                          sel[0], sel[1], sel[2], sel[3],
+                                          sel[4], sel[5]);
+                    }
+                    if (instance != NULL) {
+                        OSString *str = OSString::withCString(info);
+                        if (str != NULL) {
+                            instance->setProperty("MtkWclJoinSel", str);
+                            str->release();
+                        }
+                    }
+                }
+            }
+            }
             break;
         case IEEE80211_EVT_STA_ASSOC_DONE:
+            gWclAssocEvt++;
             if (joinPending && !assocNotified) {
                 AirportWCL::AssociationEvent event = {};
                 event.status = ic->ic_assoc_status;
                 memcpy(event.bssid, joinBSSID, 6);
                 event.driverStatus = event.status ? kIOReturnError : kIOReturnSuccess;
                 assocNotified = !event.status;
+                if (event.status) gWclAssocEvtFail++; else gWclAssocEvtOk++;
+                {
+                    MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+                    if (mx != NULL)
+                        mx->noteEvent("WCLassoc st=%u b=%02x%02x%02x%02x%02x%02x",
+                                      (unsigned)event.status,
+                                      joinBSSID[0], joinBSSID[1], joinBSSID[2],
+                                      joinBSSID[3], joinBSSID[4], joinBSSID[5]);
+                }
+                publishWCLDebug("assoc-evt");
                 instance->postMessage(this, AirportWCL::AssocComplete, &event, sizeof(event), true);
                 if (event.status)
                     finishWCLJoin(event.status, 0, kIOReturnError);
             }
             break;
         case IEEE80211_EVT_STA_DEAUTH: {
+            gWclDeauthEvt++;
+            wclLastDeauthEvtTick = mach_absolute_time();
+            {
+                MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+                if (mx != NULL) {
+                    uint8_t sa[6] = {}, b3[6] = {}, cur[6] = {};
+                    uint32_t rn = gMtkLastDeauthRawLen < 40 ? gMtkLastDeauthRawLen : 40;
+                    if (rn >= 16) memcpy(sa, gMtkLastDeauthRaw + 10, 6);
+                    if (rn >= 22) memcpy(b3, gMtkLastDeauthRaw + 16, 6);
+                    if (ic->ic_bss != NULL)
+                        memcpy(cur, ic->ic_bss->ni_bssid, 6);
+                    mx->noteEvent("WCLd r=%u st=%u sa=%02x%02x%02x%02x%02x%02x b=%02x%02x%02x cur=%02x%02x%02x",
+                                  (unsigned)gMtkLastDeauthReason,
+                                  (unsigned)gMtkLastDeauthState,
+                                  sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
+                                  b3[0], b3[1], b3[2],
+                                  cur[0], cur[1], cur[2]);
+                }
+            }
+            publishWCLDebug("deauth");
+            {
+                MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+                if (mx != NULL)
+                    mx->noteDeauthForFastScan(gMtkLastDeauthReason);
+                bool early = gMtkLastDeauthReason == 2 &&
+                    wclLastAssocTick != 0 &&
+                    mach_absolute_time() - wclLastAssocTick < 6000000000ULL;
+                if (early && ic->ic_bss != NULL) {
+                    uint8_t fb[6];
+                    memcpy(fb, ic->ic_bss->ni_bssid, 6);
+                    if (memcmp(fb, wclFailBssid, 6) == 0) {
+                        wclFailCount++;
+                    } else {
+                        memcpy(wclFailBssid, fb, 6);
+                        wclFailCount = 1;
+                    }
+                    if (mx != NULL)
+                        mx->noteEvent("WCLd fail=%u b=%02x%02x%02x%02x%02x%02x",
+                                      (unsigned)wclFailCount,
+                                      fb[0], fb[1], fb[2], fb[3], fb[4], fb[5]);
+                } else if (!early) {
+                    wclFailCount = 0;
+                }
+            }
             portAuthorized = false;
             updateWCLLinkQuality(true);
             AirportWCL::DeauthEvent event = {};
