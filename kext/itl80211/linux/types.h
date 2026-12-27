@@ -110,7 +110,32 @@
 
 #define BUILD_BUG_ON(condition) ((void)sizeof(char[1 - 2*!!(condition)]))
 
+/*
+ * Diagnostic logging is compile-time gated by MTK_DIAG:
+ *   - Debug build  (tools/build.sh ... debug): MTK_DIAG defined; full logs.
+ *   - Release build (default): MTK_DIAG undefined; XYLog/MTK_DBG compile to
+ *     no-ops and only MTK_ERR (attach/firmware/crash recovery errors) remains.
+ */
+#ifdef MTK_DIAG
+#define MTK_BUILD_VARIANT "debug"
 #define XYLog(fmt, x...)\
+do\
+{\
+kprintf("%s: " fmt, "AirportMtk7922", ##x);\
+}while(0)
+#define MTK_DBG(fmt, x...)\
+do\
+{\
+kprintf("%s: " fmt, "AirportMtk7922", ##x);\
+}while(0)
+#else
+#define MTK_BUILD_VARIANT "release"
+#define XYLog(fmt, x...) do { } while(0)
+#define MTK_DBG(fmt, x...) do { } while(0)
+#endif
+
+/* Always-on concise error/lifecycle log (both Debug and Release). */
+#define MTK_ERR(fmt, x...)\
 do\
 {\
 kprintf("%s: " fmt, "AirportMtk7922", ##x);\

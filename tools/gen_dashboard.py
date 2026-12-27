@@ -1158,7 +1158,7 @@ def main():
         next_txt = "—"
 
     if cur_stage:
-        cur_label = "可选阶段" if cur_stage["kind"] == "optional" else "当前阶段"
+        cur_label = {"optional": "可选阶段", "pending": "下一阶段目标"}.get(cur_stage["kind"], "当前阶段")
         hero_block = (
             '<section class="card hero">'
             '<div class="hero-main"><div class="hero-label">%s</div>'
@@ -1257,7 +1257,7 @@ def main():
     for s in stages:
         cls = "step" + (" current" if cur_stage and s["id"] == cur_stage["id"] else "")
         is_cur = bool(cur_stage and s["id"] == cur_stage["id"])
-        suffix = (" · 可选" if s["kind"] == "optional" else " · 当前") if is_cur else ""
+        suffix = (" · " + {"optional": "可选", "pending": "下一阶段"}.get(s["kind"], "当前")) if is_cur else ""
         steps_html.append(
             '<li class="%s"><div class="s-id">%s%s</div><div class="s-title">%s</div>%s</li>'
             % (cls, esc(s["id"]), suffix, esc(s["title"]), badge(s["kind"], s["label"]))
@@ -1392,9 +1392,9 @@ def main():
         "<li>一次性授权（挂载 U 盘 EFI + 重启）：<code>sudo sh tools/install-autoloop-privileges.sh</code></li></ul>"
     )
     details_html = "".join([
-        det("current", "当前阶段验收标准与下一步（%s）" % (cur_stage["id"] + " " + cur_stage["title"] if cur_stage else "—"), cur_body, open_default=True),
+        det("current", "阶段验收标准与下一步（%s）" % (cur_stage["id"] + " " + cur_stage["title"] if cur_stage else "—"), cur_body, open_default=True),
         det("goals", "完整开发目标（背景 / 目标 / 非目标）", md_to_html(rm["goals"]), open_default=False),
-        det("roadmap", "完整路线图 P0–P8（含每阶段验收标准与风险）", md_to_html(rm["roadmap"]) + md_to_html(rm["risks"]), open_default=False),
+        det("roadmap", "完整路线图 P0–P10（含每阶段验收标准与风险）", md_to_html(rm["roadmap"]) + md_to_html(rm["risks"]), open_default=False),
         det("arch", "架构、命名规范与参考实现", md_to_html(rm["arch"]) + md_to_html(rm["refs"]), open_default=False),
         det("tree", "目录结构、固件与许可证", md_to_html(rm["tree"]), open_default=False),
         det("progress", "自动续跑进度记录（progress.md）", prog_body, open_default=False),

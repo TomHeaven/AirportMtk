@@ -611,11 +611,15 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
                         goto err;
                     }
                     /* do software decryption */
+#ifdef MTK_DIAG
                     {
                         uint64_t dt0 = mtk_diag_now_ns();
                         m = ieee80211_decrypt(ic, m, ni);
                         mtk_diag_dec_note(dt0);
                     }
+#else
+                    m = ieee80211_decrypt(ic, m, ni);
+#endif
                     if (m == NULL) {
                         ic->ic_stats.is_rx_wepfail++;
                         goto err;
@@ -1245,12 +1249,14 @@ ieee80211_decap(struct ieee80211com *ic, mbuf_t m,
         return;
     }
     wh = mtod(m, struct ieee80211_frame *);
+#ifdef MTK_DIAG
     if (ieee80211_has_qos(wh) &&
         (ieee80211_get_qos(wh) & IEEE80211_QOS_TID) == 0) {
         uint16_t dsn = letoh16(*(const u_int16_t *)wh->i_seq) >>
                        IEEE80211_SEQ_SEQ_SHIFT;
         mtk_diag_deliv_sn(dsn);
     }
+#endif
     mcast = IEEE80211_IS_MULTICAST(wh->i_addr1);
     switch (wh->i_fc[1] & IEEE80211_FC1_DIR_MASK) {
         case IEEE80211_FC1_DIR_NODS:

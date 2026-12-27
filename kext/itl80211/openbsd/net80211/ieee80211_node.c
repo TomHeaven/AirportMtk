@@ -1531,13 +1531,17 @@ ieee80211_end_scan(struct _ifnet *ifp)
 #endif
         if (ic->ic_state != IEEE80211_S_RUN) {
 #ifdef AIRPORT_WCL
-            /* WCL join not requested (e.g. the scan started by leaveWCLNetwork
-             * after an AP DEAUTH while airportd is about to re-join): every
-             * node is rejected by ieee80211_match_bss(), so cycling through
-             * phymodes only burns ~11s (three NS SCAN passes) before airportd
-             * re-joins.  Stop after this pass; startWCLJoin() will kick a
-             * fresh targeted scan once it sets ic_wcl_join_requested. */
-            if (!ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested)
+            /* Complete a single scan pass whenever no WCL join is pending.
+             * This covers both (a) the scan started by leaveWCLNetwork after
+             * an AP DEAUTH and (b) airportd-initiated WCL scan requests:
+             * ieee80211_match_bss() rejects every node while
+             * ic_wcl_join_requested is false, so the legacy phymode loop
+             * below only runs the same full channel sweep 3 times (~6-8s)
+             * before WCL's ScanDone is posted.  WCL scan completion already
+             * fired from the SCAN_DONE event at the top of end_scan; just
+             * return so airportd receives the results after one pass and can
+             * issue its fast-scan join.  Only join requests need the loop. */
+            if (!ic->ic_wcl_join_requested)
                 return;
 #endif
             /*

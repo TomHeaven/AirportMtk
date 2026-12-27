@@ -2,13 +2,13 @@
 """P0/P1 静态检查：确认 AirportMtk7922.kext 不会与已加载的 com.zxystd.AirportItlwm 冲突。
 
 用法:
-    python3 -I tools/check_kext.py kext/build/Release/AirportMtk7922.kext
+    python3 -I tools/check_kext.py kext/build/sonoma-Release/AirportMtk7922.kext
     python3 -I tools/check_kext.py --plist kext/AirportMtk7922/Info-Sonoma.plist
     python3 -I tools/check_kext.py --source   # 仅源码级 WTBL 嵌套 TLV 静态检查
 
 检查项:
   1. bundle id 是 com.tomheaven.AirportMtk7922；
-  2. 所有 IOPCIMatch 只包含 MediaTek MT79xx Connac2 (0616/7922/7961/0608/7920/7902)，没有任何 Intel 8086 ID；
+  2. 所有 IOPCIMatch 只包含 MediaTek MT79xx Connac2/Connac3 (0616/7922/7961/0608/7920/7902/7925/0717)，没有任何 Intel 8086 ID；
   3. IOClass 只有 AirportMtk7922 / MtkPCIEDeviceWrapper；
   4. 二进制导出符号里没有 itlwm 遗留的全局符号/类名（AirportItlwm、_fWorkloop、_fCommandGate、
      IOPCIEDeviceWrapper、ItlIwx/ItlIwm/ItlIwn、zxystd）；
@@ -27,6 +27,7 @@ ALLOWED_PCI = {
     "0x061614c3", "0x792214c3",  # MT7922 / RZ616
     "0x796114c3", "0x060814c3",  # MT7921 / MT7921K
     "0x792014c3", "0x790214c3",  # MT7920 / MT7902
+    "0x792514c3", "0x071714c3",  # MT7925 (Connac3)
 }
 ALLOWED_CLASSES = {"AirportMtk7922", "MtkPCIEDeviceWrapper"}
 FORBIDDEN_SYMBOLS = [

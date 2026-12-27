@@ -1,6 +1,8 @@
 #!/bin/sh
-# deploy_usb.sh — 把 kext/build/Release/AirportMtk7922.kext 部署到 TomU100 优盘的 EFI 分区
+# deploy_usb.sh — 把构建产物部署到 TomU100 优盘的 EFI 分区
 # （只动外置盘；绝不动内置盘 EFI）。幂等。
+# 变体：MTK_DEPLOY_VARIANT=release（默认，kext/build/sonoma-Release + sequoia-awdl-Release）
+#       MTK_DEPLOY_VARIANT=debug  （kext/build/sonoma-Debug + sequoia-awdl-Debug）
 #
 # 挂载依赖：普通用户无法挂载 EFI 分区，需要一次性安装
 #   sudo sh tools/install-autoloop-privileges.sh
@@ -30,7 +32,13 @@ print("" if v is None else ("true" if v is True else ("false" if v is False else
 ' "$2"
 }
 
-KEXT="$PROJECT/kext/build/Release/AirportMtk7922.kext"
+DEPLOY_VARIANT="$(printf '%s' "${MTK_DEPLOY_VARIANT:-release}" | tr 'A-Z' 'a-z')"
+case "$DEPLOY_VARIANT" in
+    release) VARIANT_DIR="Release" ;;
+    debug) VARIANT_DIR="Debug" ;;
+    *) fail "invalid MTK_DEPLOY_VARIANT=$MTK_DEPLOY_VARIANT (use release or debug)" ;;
+esac
+KEXT="$PROJECT/kext/build/sonoma-$VARIANT_DIR/AirportMtk7922.kext"
 [ -d "$KEXT" ] || fail "kext not built: $KEXT"
 [ -x "$KEXT/Contents/MacOS/AirportMtk7922" ] || fail "kext executable missing (incomplete build): $KEXT/Contents/MacOS/AirportMtk7922"
 
@@ -66,9 +74,9 @@ COPYFILE_DISABLE=1 cp -RX "$KEXT" "$MP/EFI/OC/Kexts/" || fail "copy kext failed"
 rm -f "$MP/EFI/OC/Kexts/._AirportMtk7922.kext" 2>/dev/null || true
 
 # 3b) 可选：同时部署 macOS 15 Sequoia 版本（OpenCore 按 MinKernel/MaxKernel 选择）
-SEQ_KEXT="$PROJECT/kext/build/sequoia-Release/AirportMtk7922.kext"
+SEQ_KEXT="$PROJECT/kext/build/sequoia-$VARIANT_DIR/AirportMtk7922.kext"
 if [ "${MTK_DEPLOY_AWDL:-0}" = "1" ]; then
-    SEQ_KEXT="$PROJECT/kext/build/sequoia-awdl-Release/AirportMtk7922.kext"
+    SEQ_KEXT="$PROJECT/kext/build/sequoia-awdl-$VARIANT_DIR/AirportMtk7922.kext"
 fi
 SEQ_DEST="$MP/EFI/OC/Kexts/AirportMtk7922-Sequoia.kext"
 if [ "${MTK_DEPLOY_AWDL:-0}" = "1" ] && [ ! -x "$SEQ_KEXT/Contents/MacOS/AirportMtk7922" ]; then
@@ -158,6 +166,6 @@ fi
 
 sync
 rm -f "$LOOP/DEPLOY-BLOCKED"
-log "OK: deployed kext ($A${C:+, sequoia $C}) to $MP/EFI/OC/Kexts"
-echo "deploy_usb: OK -> $MP/EFI/OC/Kexts/AirportMtk7922.kext"
+log "OK: deployed $DEPLOY_VARIANT kext ($A${C:+, sequoia $C}) to $MP/EFI/OC/Kexts"
+echo "deploy_usb: OK ($DEPLOY_VARIANT) -> $MP/EFI/OC/Kexts/AirportMtk7922.kext"
 exit 0

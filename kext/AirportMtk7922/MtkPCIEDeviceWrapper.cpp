@@ -98,7 +98,9 @@ start(IOService *provider)
     if (!super::start(provider)) {
         return false;
     }
+#ifdef MTK_DIAG
     IOLog("%s::super start succeed\n", getName());
+#endif
     UInt8 builtIn = 0;
     setProperty("built-in", OSData::withBytes(&builtIn, sizeof(builtIn)));
     PMinit();

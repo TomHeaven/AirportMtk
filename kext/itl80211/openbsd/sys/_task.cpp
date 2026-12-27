@@ -26,6 +26,12 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOCommandGate.h>
 
+#ifdef MTK_DIAG
+#define MTK_TASK_LOG(...) IOLog(__VA_ARGS__)
+#else
+#define MTK_TASK_LOG(...) do { } while (0)
+#endif
+
 enum ETQ_STATE {
     TQ_S_CREATED,
     TQ_S_RUNNING,
@@ -62,7 +68,7 @@ taskq_next_work(struct taskq *tq, struct task *work)
 {
     struct task *next;
     
-    //    IOLog("AirportMtk7922: taskq %s lock\n", __FUNCTION__);
+    //    MTK_TASK_LOG("AirportMtk7922: taskq %s lock\n", __FUNCTION__);
     IORecursiveLockLock(tq->tq_mtx);
     
     while ((next = TAILQ_FIRST(&tq->tq_worklist)) == NULL) {
@@ -80,7 +86,7 @@ taskq_next_work(struct taskq *tq, struct task *work)
 
     next = TAILQ_FIRST(&tq->tq_worklist);
     IORecursiveLockUnlock(tq->tq_mtx);
-//    IOLog("AirportMtk7922: taskq %s unlock\n", __FUNCTION__);
+//    MTK_TASK_LOG("AirportMtk7922: taskq %s unlock\n", __FUNCTION__);
 
     if (next != NULL && tq->tq_nthreads > 1)
         IORecursiveLockWakeup(tq->tq_mtx, tq, true);
@@ -100,7 +106,7 @@ taskq_thread(void *xtq)
 
 //    WITNESS_CHECKORDER(&tq->tq_lock_object, LOP_NEWORDER, NULL);
     
-    IOLog("AirportMtk7922: taskq %s schedule task\n", __FUNCTION__);
+    MTK_TASK_LOG("AirportMtk7922: taskq %s schedule task\n", __FUNCTION__);
 
     while (taskq_next_work(tq, &work)) {
 //        WITNESS_LOCK(&tq->tq_lock_object, 0);
@@ -112,7 +118,7 @@ taskq_thread(void *xtq)
         IOSleep(1);
     }
     
-    IOLog("AirportMtk7922: taskq %s schedule task done\n", __FUNCTION__);
+    MTK_TASK_LOG("AirportMtk7922: taskq %s schedule task done\n", __FUNCTION__);
 
     IORecursiveLockLock(tq->tq_mtx);
     last = (--tq->tq_running == 0);
@@ -122,7 +128,7 @@ taskq_thread(void *xtq)
 //        KERNEL_LOCK();
 
     if (last) {
-        IOLog("AirportMtk7922: taskq %s schedule task wakeup\n", __FUNCTION__);
+        MTK_TASK_LOG("AirportMtk7922: taskq %s schedule task wakeup\n", __FUNCTION__);
         IORecursiveLockWakeup(tq->tq_mtx, tq, false);
     }
 
@@ -134,11 +140,11 @@ void taskq_create_thread(void *arg)
 {
     struct taskq *tq = (struct taskq *)arg;
     int rv;
-    IOLog("AirportMtk7922: taskq %s lock\n", __FUNCTION__);
+    MTK_TASK_LOG("AirportMtk7922: taskq %s lock\n", __FUNCTION__);
     IORecursiveLockLock(tq->tq_mtx);
     switch (tq->tq_state) {
         case TQ_S_DESTROYED:
-            IOLog("AirportMtk7922: taskq %s unlock\n", __FUNCTION__);
+            MTK_TASK_LOG("AirportMtk7922: taskq %s unlock\n", __FUNCTION__);
             IORecursiveLockUnlock(tq->tq_mtx);
             if (tq != systq) {
                 IORecursiveLockFree(tq->tq_mtx);
@@ -162,14 +168,14 @@ void taskq_create_thread(void *arg)
 
     do {
         tq->tq_running++;
-        IOLog("AirportMtk7922: taskq %s unlock\n", __FUNCTION__);
+        MTK_TASK_LOG("AirportMtk7922: taskq %s unlock\n", __FUNCTION__);
         IORecursiveLockUnlock(tq->tq_mtx);
 
         thread_t new_thread;
         rv = kernel_thread_start((thread_continue_t)taskq_thread, tq, &new_thread);
         thread_deallocate(new_thread);
 
-        IOLog("AirportMtk7922: taskq %s lock\n", __FUNCTION__);
+        MTK_TASK_LOG("AirportMtk7922: taskq %s lock\n", __FUNCTION__);
         IORecursiveLockLock(tq->tq_mtx);
         if (rv != KERN_SUCCESS) {
             IOLog("AirportMtk7922: tasq unable to create thread for \"%s\" taskq\n",
@@ -184,7 +190,7 @@ void taskq_create_thread(void *arg)
         }
     } while (tq->tq_running < tq->tq_nthreads);
     
-    IOLog("AirportMtk7922: taskq %s unlock\n", __FUNCTION__);
+    MTK_TASK_LOG("AirportMtk7922: taskq %s unlock\n", __FUNCTION__);
     IORecursiveLockUnlock(tq->tq_mtx);
 }
 

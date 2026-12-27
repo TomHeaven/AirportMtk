@@ -26,8 +26,23 @@
 #include <mach/mach_time.h>
 #include <stdarg.h>
 #include "MtkMwx.hpp"
+#include <HAL/MtkBuildDiag.hpp>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include "mtk_mwx_reg.h"
+#include "Mwx7925Reg.h"
+#include "Mwx7925Dma.h"
+#include "Mwx7925Mcu.h"
+#include "Mwx7925McuRx.h"
+#include "Mwx7925Fw.h"
+#include "Mwx7925Cfg.h"
+#include "Mwx7925Chan.h"
+#include "Mwx7925Rxd.h"
+#include "Mwx7925Sta.h"
+#include "Mwx7925Txwi.h"
+#include "Mwx7925Txp.h"
+#include "Mwx7925Txs.h"
+#include "Mwx7925TxFree.h"
+#include "Mwx7925Pwr.h"
 extern "C" {
 extern uint32_t gMtkDelivOk, gMtkDelivDup, gMtkDelivGap, gMtkDelivBack, gMtkDelivMiss;
 }
@@ -442,10 +457,54 @@ mtk_mwx_barrier(void)
     __sync_synchronize();
 }
 
+/* WFDMA interrupt mask per HAL family (P10-1d: MT7925 Connac3 branch; the
+ * Connac2 value is unchanged so MT7922 behaviour stays identical). */
+static uint32_t
+mtk_wfdma_intr_mask(enum MwxHwType t)
+{
+    if (t == MWX_HW_MT7925)
+        return MWX7925_INT_RX_DONE_ALL | MWX7925_INT_TX_DONE_ALL |
+               MWX7925_INT_MCU_CMD;
+    return MT_WFDMA_INTR_MASK;
+}
+
+/* RX ring descriptor ctrl.  Linux mt76_dma_add_rx_buf does not set
+ * LAST_SEC0; OpenBSD mwx_buf_fill sets it only for non-MT7925 hardware
+ * (MT7925 RX buffers intentionally omit LAST_SEC0). */
+static inline uint32_t
+mtk_rx_desc_ctrl(enum MwxHwType t, uint32_t len)
+{
+    uint32_t ctrl = MT_DMA_CTL_SD_LEN0(len);
+    if (t != MWX_HW_MT7925)
+        ctrl |= MT_DMA_CTL_LAST_SEC0;
+    return ctrl;
+}
+
 /* Translate a bus address to a BAR0 offset (HIF L1 remap for CONN_ON/TOP regs). */
 uint32_t MtkMwx::
 regAddr(uint32_t reg)
 {
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-1d: Connac3 fixed map + L1 remap window (OpenBSD
+         * mwx_reg_addr/mt7925_map_reg_l1; low_limit 0x200000). */
+        uint32_t out = 0;
+        if (mwx7925RegMapDirect(reg, &out))
+            return out;
+        if (mwx7925RegIsL1(reg)) {
+            volatile uint32_t *remap =
+                (volatile uint32_t *)(fBarHandle + MWX7925_HIF_REMAP_L1);
+            uint32_t v = *remap;
+            v = (v & ~MWX7925_HIF_REMAP_L1_MASK) |
+                mwx7925RegL1RemapValue(reg);
+            *remap = v;
+            mtk_mwx_barrier();
+            (void)*remap;
+            mtk_mwx_barrier();
+            return mwx7925RegL1Offset(reg);
+        }
+        XYLog("%s: unsupported MT7925 register 0x%08x\n", __FUNCTION__, reg);
+        return 0;
+    }
     if (reg < 0x100000)
         return reg;
 
@@ -538,7 +597,7 @@ mcuFwPmctrl()
             break;
     }
     if (i == MWX_MCU_INIT_RETRY_COUNT) {
-        XYLog("%s: firmware own failed\n", __FUNCTION__);
+        MTK_ERR("%s: firmware own failed\n", __FUNCTION__);
         return EIO;
     }
     return 0;
@@ -556,7 +615,7 @@ mcuDrvPmctrl()
             break;
     }
     if (i == MWX_MCU_INIT_RETRY_COUNT) {
-        XYLog("%s: driver own failed\n", __FUNCTION__);
+        MTK_ERR("%s: driver own failed\n", __FUNCTION__);
         return EIO;
     }
     return 0;
@@ -571,14 +630,16 @@ mcuDrvPmctrl()
 int MtkMwx::
 hwWfsysReset()
 {
+    uint32_t rstReg = (fHwType == MWX_HW_MT7925) ? MWX7925_WFSYS_SW_RST_B :
+                      MT_WFSYS_SW_RST_B;
     regRmw(MT_MCU2HOST_SW_INT_ENA, MT_MCU_CMD_WAKE_RX_PCIE, MT_MCU_CMD_WAKE_RX_PCIE);
 
-    regRmw(MT_WFSYS_SW_RST_B, 0, WFSYS_SW_RST_B);                /* assert reset */
-    IODelay(50 * 1000);                                         /* 50 ms */
-    regRmw(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B, WFSYS_SW_RST_B);  /* release reset */
+    regRmw(rstReg, 0, WFSYS_SW_RST_B);                /* assert reset */
+    IODelay(50 * 1000);                               /* 50 ms */
+    regRmw(rstReg, WFSYS_SW_RST_B, WFSYS_SW_RST_B);   /* release reset */
 
-    if (regPoll(MT_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 500) != 0) {
-        XYLog("%s: WFSYS reset timeout\n", __FUNCTION__);
+    if (regPoll(rstReg, WFSYS_SW_INIT_DONE, WFSYS_SW_INIT_DONE, 500) != 0) {
+        MTK_ERR("%s: WFSYS reset timeout (reg=0x%08x)\n", __FUNCTION__, rstReg);
         return ETIMEDOUT;
     }
     return 0;
@@ -589,6 +650,26 @@ hwIntMask()
 {
     regWrite(MT_WFDMA0_HOST_INT_ENA, 0);
     regWrite(MT_PCIE_MAC_INT_ENABLE, 0xff);
+}
+
+/* P10-2q: MT7925 WFDMA extra programming after TX/RX DMA enable
+ * (OpenBSD mwx_dma_enable MT7925 branch / Linux Mwx7925Dma.h 21-step plan):
+ * UWFDMA0_GLO_CFG_EXT1 bit28 + interrupt priority registers.  RST_DRX_PTR is
+ * written alongside RST_DTX_PTR at the call sites. */
+void MtkMwx::
+hwWfdmaMt7925Extras()
+{
+    if (fHwType != MWX_HW_MT7925)
+        return;
+    regRmw(MWX7925_UWFDMA0_GLO_CFG_EXT1,
+           MWX7925_UWFDMA0_GLO_CFG_EXT1_BIT28,
+           MWX7925_UWFDMA0_GLO_CFG_EXT1_BIT28);
+    regRmw(MWX7925_WFDMA0_INT_RX_PRI,
+           MWX7925_WFDMA0_INT_RX_PRI_VAL,
+           MWX7925_WFDMA0_INT_RX_PRI_VAL);
+    regRmw(MWX7925_WFDMA0_INT_TX_PRI,
+           MWX7925_WFDMA0_INT_TX_PRI_VAL,
+           MWX7925_WFDMA0_INT_TX_PRI_VAL);
 }
 
 
@@ -723,7 +804,7 @@ rxFillQueue(MwxDmaQueue *q, MwxDmaBuf *b)
     d = (struct mtk_mwx_desc *)q->desc.vaddr;
     for (i = 0; i + 1 < q->count; i++) {
         d[i].buf0 = (uint32_t)(b->paddr + (uint64_t)i * MT_RX_BUF_SIZE);
-        d[i].ctrl = htole32(MT_DMA_CTL_SD_LEN0(MT_RX_BUF_SIZE) | MT_DMA_CTL_LAST_SEC0);
+        d[i].ctrl = htole32(mtk_rx_desc_ctrl(fHwType, MT_RX_BUF_SIZE));
         d[i].buf1 = 0;
         d[i].info = 0;
     }
@@ -759,8 +840,8 @@ rxFillDataQueue()
     }
     for (i = 0; i + 1 < fDmaRx.count; i++) {
         d[i].buf0 = (uint32_t)fRxSlots[i].paddr;
-        d[i].ctrl = htole32(MT_DMA_CTL_SD_LEN0(MT_RX_DATA_BUF_SIZE) |
-                            MT_DMA_CTL_LAST_SEC0);
+        d[i].ctrl = htole32(mtk_rx_desc_ctrl(fHwType,
+                                             MT_RX_DATA_BUF_SIZE));
         d[i].buf1 = 0;
         d[i].info = 0;
     }
@@ -803,7 +884,7 @@ mwxRxFill()
         dmaFree(&fRxBufMcu);
         dmaFree(&fRxBufFwdl);
         hwProp("MtkRxFill", "unavailable:alloc");
-        XYLog("%s: RX buffer allocation failed\n", __FUNCTION__);
+        MTK_ERR("%s: RX buffer allocation failed\n", __FUNCTION__);
         return false;
     }
     if (dl.hasMcuWaRing) {
@@ -849,15 +930,15 @@ mwxDmaInit()
         return 0;
     hwProp("MtkDma", "probing");
 
-    if (dmaQueueAlloc(&fDmaTx, MWX_TX_RING_COUNT, MT_TX_DATA_RING_BASE) != 0 ||
-        dmaQueueAlloc(&fDmaTxMcu, MWX_TX_RING_COUNT, dl.txMcuRingBase) != 0 ||
-        dmaQueueAlloc(&fDmaTxFwdl, MWX_TX_FWDL_COUNT, MT_TX_FWDL_RING_BASE) != 0 ||
-        dmaQueueAlloc(&fDmaRx, MWX_RX_RING_COUNT, dl.rxDataRingBase) != 0 ||
+    if (dmaQueueAlloc(&fDmaTx, dl.txDataCount, MT_TX_DATA_RING_BASE) != 0 ||
+        dmaQueueAlloc(&fDmaTxMcu, dl.txMcuCount, dl.txMcuRingBase) != 0 ||
+        dmaQueueAlloc(&fDmaTxFwdl, dl.txFwdlCount, MT_TX_FWDL_RING_BASE) != 0 ||
+        dmaQueueAlloc(&fDmaRx, dl.rxDataCount, dl.rxDataRingBase) != 0 ||
         (dl.hasMcuWaRing &&
-         dmaQueueAlloc(&fDmaRxMcu, MWX_RX_MCU_RING_COUNT, dl.rxWaRingBase) != 0) ||
+         dmaQueueAlloc(&fDmaRxMcu, dl.rxMcuCount, dl.rxWaRingBase) != 0) ||
         dmaQueueAlloc(&fDmaRxFwdl, dl.rxEventCount, dl.rxEventRingBase) != 0) {
         hwProp("MtkDma", "unavailable:alloc");
-        XYLog("%s: DMA ring allocation failed\n", __FUNCTION__);
+        MTK_ERR("%s: DMA ring allocation failed\n", __FUNCTION__);
         mwxDmaTeardown();
         return ENOMEM;
     }
@@ -895,7 +976,7 @@ mwxDmaInit()
     /* mwx_dma_reset(1): WFSYS reset after disabling DMA, then program rings */
     if (hwWfsysReset() != 0) {
         hwProp("MtkDma", "unavailable:wfsys-reset");
-        XYLog("%s: second WFSYS reset failed\n", __FUNCTION__);
+        MTK_ERR("%s: second WFSYS reset failed\n", __FUNCTION__);
         return EIO;
     }
 
@@ -922,19 +1003,23 @@ mwxDmaInit()
         const struct MwxPrefetchEntry *pe = &dl.prefetch[pi];
         uint32_t reg = (pe->isTx ? MT_WFDMA0_TX_RING0_EXT_CTRL :
                         MT_WFDMA0_RX_RING0_EXT_CTRL) + (uint32_t)pe->ring * 4;
-        regWrite(reg, ((uint32_t)pe->base << 16) | MWX_PREFETCH_DEPTH);
+        regWrite(reg, ((uint32_t)pe->base << 16) |
+                      (uint32_t)(pe->depth ? pe->depth : MWX_PREFETCH_DEPTH));
     }
 
     regWrite(MT_WFDMA0_RST_DTX_PTR, 0xffffffff);
+    if (fHwType == MWX_HW_MT7925)
+        regWrite(MWX7925_WFDMA0_RST_DRX_PTR, 0xffffffffu);
     regWrite(MT_WFDMA0_PRI_DLY_INT_CFG0, 0);
     regRmw(MT_WFDMA0_GLO_CFG, globits, globits);
     mtk_mwx_barrier();
     regRmw(MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN,
            MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN);
+    hwWfdmaMt7925Extras();
     regRmw(MT_WFDMA_DUMMY_CR, MT_WFDMA_NEED_REINIT, MT_WFDMA_NEED_REINIT);
     /* enable interrupts for TX/RX rings + MCU command (mwx_dma_enable);
      * MT7902 clears the WM2 RX-done mask bit (Linux irq_map). */
-    intrMask = MT_WFDMA_INTR_MASK;
+    intrMask = mtk_wfdma_intr_mask(fHwType);
     if (!dl.wm2IrqEnabled)
         intrMask &= ~MT_INT_RX_DONE_WM2;
     regWrite(MT_WFDMA0_HOST_INT_ENA, intrMask);
@@ -960,7 +1045,7 @@ mwxDmaInit()
         (cfg & (MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN)) !=
             (MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN)) {
         hwProp("MtkDma", "unavailable:verify");
-        XYLog("%s: WFDMA0 verify failed (cfg=0x%08x base=0x%08x)\n", __FUNCTION__, cfg, base);
+        MTK_ERR("%s: WFDMA0 verify failed (cfg=0x%08x base=0x%08x)\n", __FUNCTION__, cfg, base);
         mwxDmaTeardown();
         return EIO;
     }
@@ -1019,8 +1104,7 @@ rxRefillSimple(MwxDmaQueue *q, MwxDmaBuf *b)
     d = (struct mtk_mwx_desc *)q->desc.vaddr;
     for (i = 0; i + 1 < q->count; i++) {
         d[i].buf0 = (uint32_t)(b->paddr + (uint64_t)i * MT_RX_BUF_SIZE);
-        d[i].ctrl = htole32(MT_DMA_CTL_SD_LEN0(MT_RX_BUF_SIZE) |
-                            MT_DMA_CTL_LAST_SEC0);
+        d[i].ctrl = htole32(mtk_rx_desc_ctrl(fHwType, MT_RX_BUF_SIZE));
         d[i].buf1 = 0;
         d[i].info = 0;
     }
@@ -1090,17 +1174,21 @@ mwxDmaResume()
         const struct MwxPrefetchEntry *pe = &dl.prefetch[pi];
         uint32_t reg = (pe->isTx ? MT_WFDMA0_TX_RING0_EXT_CTRL :
                         MT_WFDMA0_RX_RING0_EXT_CTRL) + (uint32_t)pe->ring * 4;
-        regWrite(reg, ((uint32_t)pe->base << 16) | MWX_PREFETCH_DEPTH);
+        regWrite(reg, ((uint32_t)pe->base << 16) |
+                      (uint32_t)(pe->depth ? pe->depth : MWX_PREFETCH_DEPTH));
     }
 
     regWrite(MT_WFDMA0_RST_DTX_PTR, 0xffffffff);
+    if (fHwType == MWX_HW_MT7925)
+        regWrite(MWX7925_WFDMA0_RST_DRX_PTR, 0xffffffffu);
     regWrite(MT_WFDMA0_PRI_DLY_INT_CFG0, 0);
     regRmw(MT_WFDMA0_GLO_CFG, globits, globits);
     mtk_mwx_barrier();
     regRmw(MT_WFDMA0_GLO_CFG, MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN,
            MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN);
+    hwWfdmaMt7925Extras();
     regRmw(MT_WFDMA_DUMMY_CR, MT_WFDMA_NEED_REINIT, MT_WFDMA_NEED_REINIT);
-    intrMask = MT_WFDMA_INTR_MASK;
+    intrMask = mtk_wfdma_intr_mask(fHwType);
     if (!dl.wm2IrqEnabled)
         intrMask &= ~MT_INT_RX_DONE_WM2;
     regWrite(MT_WFDMA0_HOST_INT_ENA, intrMask);
@@ -1125,13 +1213,32 @@ mwxDmaResume()
 int MtkMwx::
 hwSuspend()
 {
-    int rv_hif, rv_ds, rv_dma, rv_fw;
+    int rv_hif, rv_ds, rv_dma, rv_fw, rv_drv = 0;
     char dg[128];
 
     if (!fAttached || !fHwMapped || !fFwLoaded || fMcuCoredump > 0 || fSuspended)
         return 0;
-    rv_hif = mcuSetHifSuspend(1);
-    rv_ds = mcuSetDeepSleep(1);
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-4e/4x: Linux mt7925_pci_suspend order: drv_pmctrl (claim
+         * ownership) -> deep_sleep(true) -> hif_suspend(true, no wait) ->
+         * wait for the unsolicited HIF_CTRL idle event (up to 200 ms; Linux
+         * waits 3 s) before tearing down DMA. */
+        bool oldInject = fInjectRx;
+        fInjectRx = false;
+        fMt7925HifIdle = 0;
+        fMt7925HifResumed = 0;
+        rv_drv = mcuDrvPmctrl();
+        rv_ds = mcuSetDeepSleep(1);
+        rv_hif = mcuSetHifSuspend(1, 0);
+        for (int i = 0; i < 200 && !fMt7925HifIdle; i++) {
+            (void)mcuPollRx();
+            IODelay(1000);
+        }
+        fInjectRx = oldInject;
+    } else {
+        rv_hif = mcuSetHifSuspend(1);
+        rv_ds = mcuSetDeepSleep(1);
+    }
     regRmw(MT_WFDMA0_GLO_CFG, 0,
            MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN |
            MT_WFDMA0_GLO_CFG_CSR_DISP_BASE_PTR_CHAIN_EN |
@@ -1147,8 +1254,14 @@ hwSuspend()
     regWrite(MT_PCIE_MAC_INT_ENABLE, 0);
     rv_fw = mcuFwPmctrl();
     fSuspended = 1;
-    snprintf(dg, sizeof(dg), "hif=%d ds=%d dma=%d fw=%d",
-             rv_hif, rv_ds, rv_dma, rv_fw);
+    if (fHwType == MWX_HW_MT7925)
+        snprintf(dg, sizeof(dg),
+                 "drv=%d hif=%d ds=%d dma=%d fw=%d idle=%u ev=%u",
+                 rv_drv, rv_hif, rv_ds, rv_dma, rv_fw,
+                 (unsigned)fMt7925HifIdle, (unsigned)fMt7925HifEvents);
+    else
+        snprintf(dg, sizeof(dg), "hif=%d ds=%d dma=%d fw=%d",
+                 rv_hif, rv_ds, rv_dma, rv_fw);
     hwProp("MtkPmSuspend", dg);
     return rv_fw;
 }
@@ -1187,6 +1300,7 @@ hwResume()
     pciEnsureAttachment();
     memset(fMcuWaitCmd, 0, sizeof(fMcuWaitCmd));
     memset(fMcuWaitDone, 0, sizeof(fMcuWaitDone));
+    memset(fMcuWaitErr, 0, sizeof(fMcuWaitErr));
     memset(fMcuWaitRspLen, 0, sizeof(fMcuWaitRspLen));
     rv_drv = mcuDrvPmctrl();
     rv_dma = rv_ds = rv_hif = -1;
@@ -1200,14 +1314,31 @@ hwResume()
          * synchronous HIF_CTRL(hif_suspend=0) wait; retry a couple of times
          * rather than immediately falling back to a full firmware reload. */
         pollIrqAck();
-        rv_ds = mcuSetDeepSleep(0);
-        IOSleep(5);
-        /* Single short liveness probe: if firmware survived D3hot the UNI
-         * response arrives within a few ms; if the chip lost firmware in
-         * D3cold (observed on this platform: hif=60 after 3 s, two retries
-         * also time out) fail fast and go straight to hwReinitFull instead
-         * of adding ~9 s to the wake reconnect. */
-        rv_hif = mcuSetHifSuspend(0, 400);
+        if (fHwType == MWX_HW_MT7925) {
+            /* P10-4e/4x: Linux resume order: hif_suspend(false, no wait) ->
+             * wait for the unsolicited HIF_CTRL resume event (up to 200 ms)
+             * -> deep_sleep(false). */
+            bool oldInject = fInjectRx;
+            fInjectRx = false;
+            fMt7925HifIdle = 0;
+            fMt7925HifResumed = 0;
+            rv_hif = mcuSetHifSuspend(0, 0);
+            for (int i = 0; i < 200 && !fMt7925HifResumed; i++) {
+                (void)mcuPollRx();
+                IODelay(1000);
+            }
+            rv_ds = mcuSetDeepSleep(0);
+            fInjectRx = oldInject;
+        } else {
+            rv_ds = mcuSetDeepSleep(0);
+            IOSleep(5);
+            /* Single short liveness probe: if firmware survived D3hot the UNI
+             * response arrives within a few ms; if the chip lost firmware in
+             * D3cold (observed on this platform: hif=60 after 3 s, two retries
+             * also time out) fail fast and go straight to hwReinitFull instead
+             * of adding ~9 s to the wake reconnect. */
+            rv_hif = mcuSetHifSuspend(0, 400);
+        }
         if (rv_hif == 0 && rv_ds == 0)
             hwIntMask();
     }
@@ -1224,8 +1355,13 @@ hwResume()
         return rri;
     }
     fSuspended = 0;
-    snprintf(dg, sizeof(dg), "drv=%d dma=%d ds=%d hif=%d",
-             rv_drv, rv_dma, rv_ds, rv_hif);
+    if (fHwType == MWX_HW_MT7925)
+        snprintf(dg, sizeof(dg), "drv=%d dma=%d ds=%d hif=%d resumed=%u ev=%u",
+                 rv_drv, rv_dma, rv_ds, rv_hif,
+                 (unsigned)fMt7925HifResumed, (unsigned)fMt7925HifEvents);
+    else
+        snprintf(dg, sizeof(dg), "drv=%d dma=%d ds=%d hif=%d",
+                 rv_drv, rv_dma, rv_ds, rv_hif);
     hwProp("MtkPmResume", dg);
     XYLog("%s: %s\n", __FUNCTION__, dg);
     return 0;
@@ -1249,8 +1385,11 @@ hwReinitFull()
     XYLog("%s: full hw reinit after wake\n", __FUNCTION__);
     hwProp("MtkPmReinit", "start");
     pciEnsureAttachment();
+    if (fHwType == MWX_HW_MT7925)
+        (void)mcuDrvPmctrl();   /* P10-4e: reclaim ownership before reset */
     memset(fMcuWaitCmd, 0, sizeof(fMcuWaitCmd));
     memset(fMcuWaitDone, 0, sizeof(fMcuWaitDone));
+    memset(fMcuWaitErr, 0, sizeof(fMcuWaitErr));
     memset(fMcuWaitRspLen, 0, sizeof(fMcuWaitRspLen));
     memset(fMcuLastRsp, 0, sizeof(fMcuLastRsp));
     fMcuLastRspLen = 0;
@@ -1283,20 +1422,36 @@ hwReinitFull()
     (void)mcuGetNicCapability();
     (void)mcuFwLog2Host(1);
     (void)mcuSetEeprom();
-    (void)hwMacInit();
-    (void)mcuSetDeepSleep(1);
-    (void)mcuSetDeepSleep(0);
-    (void)mcuSetMacEnable(0, 1);
-    (void)mcuSetChannelDomain(fIc);
-    (void)mcuSetRateTxpower();
-    {
-        int rvad = mcuUniAddDev(true);
-        int rvtx = mcuSetEdca(fIc);
-        const uint32_t relax = mtkRfcrRelaxMask();
+    if (fHwType == MWX_HW_MT7925) {
+        fMt7925BringupOnly = false;
+        fMt7925ScanActive = false;
+        fMt7925ScanDone = false;
+        fMt7925AmsduActive = false;
+        fMt7925AmsduLen = 0;
+        fMt7925AmsduTick = 0;
+        fMt7925HifIdle = 0;
+        fMt7925HifResumed = 0;
+        fMt7925PreInitOk = (mwx7925PreInit(fIc) == 0);
+        fScanReady = fMt7925PreInitOk;
+        hwProp("MtkMt7925Bringup",
+               fScanReady ? "ok (reinit fw+niccap+preinit; scanReady=1)" :
+                            "unavailable (reinit preinit; scanReady=0)");
+    } else {
+        (void)hwMacInit();
+        (void)mcuSetDeepSleep(1);
+        (void)mcuSetDeepSleep(0);
+        (void)mcuSetMacEnable(0, 1);
+        (void)mcuSetChannelDomain(fIc);
+        (void)mcuSetRateTxpower();
+        {
+            int rvad = mcuUniAddDev(true);
+            int rvtx = mcuSetEdca(fIc);
+            const uint32_t relax = mtkRfcrRelaxMask();
 
-        regRmw(MT_WF_RFCR(0), 0, relax);
-        regRmw(MT_WF_RFCR(1), 0, relax);
-        fScanReady = (rvad == 0 && rvtx == 0);
+            regRmw(MT_WF_RFCR(0), 0, relax);
+            regRmw(MT_WF_RFCR(1), 0, relax);
+            fScanReady = (rvad == 0 && rvtx == 0);
+        }
     }
     {
         uint32_t is = regRead(MT_WFDMA0_HOST_INT_STA);
@@ -1322,6 +1477,9 @@ hwReinitFull()
     fTxInProgress = 0;
     fFwLoaded = true;
     fSuspended = 0;
+    fMcuTimeoutStreak = 0;
+    fCrashPending = false;
+    fCrashReported = false;
     snprintf(dg, sizeof(dg), "ok scanReady=%d",
              fScanReady ? 1 : 0);
     hwProp("MtkPmReinit", dg);
@@ -1330,9 +1488,33 @@ hwReinitFull()
 }
 
 /* Expose hwProbe state on the controller so it is visible without root dmesg. */
+#ifndef MTK_DIAG
+/* Release keeps only a small set of boot/health properties; every verbose
+ * Mtk* diagnostic property is Debug-only (see docs/DEBUG-RELEASE-BUILD.md). */
+static bool
+mtkReleasePropAllowed(const char *key)
+{
+    static const char *const allowed[] = {
+        "MtkBuild", "MtkInterface", "MtkHwType", "MtkChipId", "MtkHwRev",
+        "MtkHwProbe", "MtkFw", "MtkFwSel", "MtkMac", "MtkWfsysRst",
+        "MtkDma", "MtkRxFill", "MtkNicCap", "MtkStaState", "MtkWpa",
+        "MtkCrashDiag", "MtkPmReinit",
+    };
+    for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        if (strcmp(key, allowed[i]) == 0)
+            return true;
+    }
+    return false;
+}
+#endif
+
 void MtkMwx::
 hwProp(const char *key, const char *val)
 {
+#ifndef MTK_DIAG
+    if (key == NULL || !mtkReleasePropAllowed(key))
+        return;
+#endif
     IOService *svc = getController();
     if (svc != NULL && val != NULL)
         svc->setProperty(key, val);
@@ -1341,6 +1523,7 @@ hwProp(const char *key, const char *val)
 void MtkMwx::
 noteEvent(const char *fmt, ...)
 {
+#ifdef MTK_DIAG
     char body[72];
     va_list ap;
     uint64_t ns = 0;
@@ -1356,11 +1539,19 @@ noteEvent(const char *fmt, ...)
     fEvtRingIdx = idx + 1;
     snprintf(fEvtRing[idx % 192], sizeof(fEvtRing[0]), "%llu %s",
              (unsigned long long)(ns / 1000000ULL), body);
+#else
+    (void)fmt;
+#endif
 }
 
 void MtkMwx::
 hwTeardown()
 {
+    if (fMt7925Clc != NULL) {
+        ::free(fMt7925Clc);
+        fMt7925Clc = NULL;
+        fMt7925ClcLen = 0;
+    }
     {
         uint32_t oi;
         for (oi = 0; oi < fTxOrphanN && oi < sizeof(fTxOrphan) / sizeof(fTxOrphan[0]); oi++) {
@@ -1924,7 +2115,7 @@ hwProbe(IOPCIDevice *device)
     err = pci_mapreg_map(&pa, PCI_MAPREG_START, 0, 0,
                          &fBarMap, &fBarHandle, NULL, &fBarSize, 0);
     if (err != 0 || fBarMap == NULL || fBarHandle == NULL) {
-        XYLog("%s: BAR0 map failed (err %d)\n", __FUNCTION__, err);
+        MTK_ERR("%s: BAR0 map failed (err %d)\n", __FUNCTION__, err);
         snprintf(diag, sizeof(diag), "unavailable:bar-map(err=%d)", err);
         hwProp("MtkHwProbe", diag);
         if (fBarMap != NULL) {
@@ -1951,11 +2142,18 @@ hwProbe(IOPCIDevice *device)
     }
 
     {
+        UInt16 devidEarly = device != NULL ?
+            device->configRead16(kIOPCIConfigDeviceID) : 0;
+        if (devidEarly == 0x7925 || devidEarly == 0x0717)
+            fHwType = MWX_HW_MT7925;   /* provisional for MT7925 regAddr */
+    }
+    {
         /* Snapshot key chip state BEFORE any write so we can tell whether a
          * boot followed a real chip power cycle (LPCTL/MISC/WFSYS). */
         uint32_t pre_lp = regRead(MT_CONN_ON_LPCTL);
         uint32_t pre_misc = regRead(MT_CONN_ON_MISC);
-        uint32_t pre_ws = regRead(MT_WFSYS_SW_RST_B);
+        uint32_t pre_ws = regRead(fHwType == MWX_HW_MT7925 ?
+                                  MWX7925_WFSYS_SW_RST_B : MT_WFSYS_SW_RST_B);
         uint32_t pre_lpcr = regRead(MT_TOP_LPCR_HOST_BAND0);
         int fwrv, drvrv;
         if ((pre_lp & PCIE_LPCR_HOST_OWN_SYNC) == 0 &&
@@ -1972,6 +2170,38 @@ hwProbe(IOPCIDevice *device)
         } else {
             fwrv = mcuFwPmctrl();
             drvrv = (fwrv == 0) ? mcuDrvPmctrl() : -1;
+        }
+        if ((fwrv != 0 || drvrv != 0) && fHwType == MWX_HW_MT7925) {
+            /* P10-2t: MT7925 uses the Connac3 fixed map/L1 remap; the
+             * Connac2 TOP_RGU/PM/FLR recovery ladder below touches wrong
+             * registers.  Do one simple WFSYS reset + ownership retry,
+             * matching hwWfsysReset()'s MT7925 register. */
+            uint32_t w0 = regRead(MWX7925_WFSYS_SW_RST_B);
+            int wpoll, fwz, drvz;
+
+            regWrite(MWX7925_WFSYS_SW_RST_B, w0 & ~WFSYS_SW_RST_B);
+            IODelay(50 * 1000);
+            regWrite(MWX7925_WFSYS_SW_RST_B,
+                     (w0 & ~WFSYS_SW_RST_B) | WFSYS_SW_RST_B);
+            wpoll = regPoll(MWX7925_WFSYS_SW_RST_B, WFSYS_SW_INIT_DONE,
+                            WFSYS_SW_INIT_DONE, 2000);
+            IODelay(50 * 1000);
+            fwz = mcuFwPmctrl();
+            drvz = (fwz == 0) ? mcuDrvPmctrl() : -1;
+            snprintf(diag, sizeof(diag),
+                     "mt7925 own retry wpoll=%d fw=%d drv=%d", wpoll, fwz, drvz);
+            hwProp("MtkHwProbeDiag", diag);
+            XYLog("%s: %s\n", __FUNCTION__, diag);
+            if (fwz == 0 && drvz == 0) {
+                fwrv = 0;
+                drvrv = 0;
+            } else {
+                hwProp("MtkHwProbe",
+                       fwz != 0 ? "unavailable:mt7925-fw-own-timeout"
+                                : "unavailable:mt7925-drv-own-timeout");
+                hwTeardown();
+                return false;
+            }
         }
         if (fwrv != 0 || drvrv != 0) {
             /* Recovery ladder for a hung on-chip MCU (e.g. firmware coredump
@@ -2322,7 +2552,7 @@ hwProbe(IOPCIDevice *device)
                      sctl0, sctl_a, sctl1, chip6, fw6, drv6, lp6,
                      acpistr, chip7, fw7, drv7, lp7);
             hwProp("MtkHwProbeDiag", pd);
-            XYLog("%s: pmctrl failed, %s\n", __FUNCTION__, pd);
+            MTK_ERR("%s: pmctrl failed, %s\n", __FUNCTION__, pd);
             if (!ok) {
                 uint32_t miscEnd = regRead(MT_CONN_ON_MISC);
                 uint32_t lpEnd = regRead(MT_CONN_ON_LPCTL);
@@ -2367,16 +2597,24 @@ hwProbe(IOPCIDevice *device)
     {
         const char *ht = fHwType == MWX_HW_MT7920 ? "MT7920" :
                          fHwType == MWX_HW_MT7921 ? "MT7921" :
-                         fHwType == MWX_HW_MT7902 ? "MT7902" : "MT7922";
+                         fHwType == MWX_HW_MT7902 ? "MT7902" :
+                         fHwType == MWX_HW_MT7925 ? "MT7925" : "MT7922";
         XYLog("%s: %s hardware: chipid=0x%04x rev=0x%02x bound=0x%08x (raw chipid=0x%08x rev=0x%08x)\n",
               __FUNCTION__, ht, fChipId, fHwRev, bound, chipid_raw, rev_raw);
         hwProp("MtkHwType", ht);
+        hwProp("MtkBuild", MTK_BUILD_VARIANT);
     }
 
     snprintf(diag, sizeof(diag), "0x%04x", fChipId);   hwProp("MtkChipId", diag);
     snprintf(diag, sizeof(diag), "0x%02x", fHwRev);     hwProp("MtkHwRev", diag);
     snprintf(diag, sizeof(diag), "0x%08x", bound);      hwProp("MtkBound", diag);
     snprintf(diag, sizeof(diag), "0x%x", (unsigned)fBarSize); hwProp("MtkBarSize", diag);
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-1d: OpenBSD mwx_attach enables EMI sleep-protect before the
+         * WFSYS reset on MT7925.  Skipped for all Connac2 chips. */
+        regRmw(MT_HW_EMI_CTL, MT_HW_EMI_CTL_SLPPROT_EN,
+               MT_HW_EMI_CTL_SLPPROT_EN);
+    }
     hwProp("MtkHwProbe", "ok");
     return true;
 }
@@ -2409,16 +2647,26 @@ mtk_match(IOPCIDevice *device)
     UInt16 devid = device->configRead16(kIOPCIConfigDeviceID);
     if (vendor != 0x14c3)
         return false;
+    /* P10-4y: emergency rollback gate for Connac3 hardware: boot with
+     * -mtkno7925 to leave MT7925/RZ717 unbound without rebuilding the kext
+     * (MT7922/MT7921 paths are unaffected). */
+    if (devid == 0x7925 || devid == 0x0717) {
+        int no7925 = 0;
+        if (PE_parse_boot_argn("-mtkno7925", &no7925, sizeof(no7925)) &&
+            no7925)
+            return false;
+    }
     /* P9a: only bind Connac2 sibling PCI IDs when their firmware blobs are
      * actually embedded in FwBinary.cpp (P9a-2).  MT7921 (0x7961/0x0608) can
      * be MT7920 depending on MT_HW_BOUND bit7, so require both firmware sets.
      * This keeps unsupported sibling cards on the unbound/stub path instead
      * of attaching a non-functional interface. */
-    return mwxPciDevidSupported(devid,
-                                mtk_fw_blobs_present(MWX_HW_MT7920),
-                                mtk_fw_blobs_present(MWX_HW_MT7921),
-                                mtk_fw_blobs_present(MWX_HW_MT7922),
-                                mtk_fw_blobs_present(MWX_HW_MT7902));
+    return mwxPciDevidSupportedEx(devid,
+                                  mtk_fw_blobs_present(MWX_HW_MT7920),
+                                  mtk_fw_blobs_present(MWX_HW_MT7921),
+                                  mtk_fw_blobs_present(MWX_HW_MT7922),
+                                  mtk_fw_blobs_present(MWX_HW_MT7902),
+                                  mtk_fw_blobs_present(MWX_HW_MT7925));
 }
 
 bool MtkMwx::
@@ -2476,6 +2724,29 @@ attach(IOPCIDevice *device)
     fTxRaceCount = 0;
     fPmHandshakeFailed = false;
     fSuspended = 0;
+    fScanReady = false;
+    fMt7925BringupOnly = false;
+    fMt7925PreInitOk = false;
+    fMt7925ScanActive = false;
+    fMt7925HifIdle = 0;
+    fMt7925HifResumed = 0;
+    fMt7925HifEvents = 0;
+    fMt7925ScanDone = false;
+    fMt7925ScanRuns = fMt7925ScanDones = fMt7925ScanTimeouts = 0;
+    fMt7925ScanRxFrames = fMt7925ScanBcn = fMt7925ScanProbe = 0;
+    fMt7925ScanInjected = fMt7925ScanInjectFail = 0;
+    fMt7925ScanBeacons = fMt7925ScanSeqDone = 0;
+    fMt7925Clc = NULL;
+    fMt7925ClcLen = 0;
+    fRxHdrTrans = fRxHdrTransDrop = 0;
+    fRxCtlBar = 0;
+    fMt7925AmsduActive = false;
+    fMt7925AmsduLen = 0;
+    fMt7925AmsduTick = 0;
+    memset(fMcuWaitCmd, 0, sizeof(fMcuWaitCmd));
+    memset(fMcuWaitDone, 0, sizeof(fMcuWaitDone));
+    memset(fMcuWaitErr, 0, sizeof(fMcuWaitErr));
+    memset(fMcuWaitRspLen, 0, sizeof(fMcuWaitRspLen));
 
     XYLog("%s: MT7922 P1 stub attach: pci %04x:%04x rev %02x\n", __FUNCTION__,
           device->configRead16(kIOPCIConfigVendorID),
@@ -2511,7 +2782,7 @@ attach(IOPCIDevice *device)
                         if (mcuGetNicCapability() == 0)
                             XYLog("%s: P2 B8 ok: NIC capability read\n", __FUNCTION__);
                         else
-                            XYLog("%s: P2 B8 unavailable: NIC capability failed\n", __FUNCTION__);
+                            MTK_ERR("%s: P2 B8 unavailable: NIC capability failed\n", __FUNCTION__);
                         /* P2 B9: MCU init — fw log to host + efuse buffer mode */
                         {
                             int rvl = mcuFwLog2Host(1);
@@ -2526,10 +2797,20 @@ attach(IOPCIDevice *device)
                             }
                             XYLog("%s: P2 B9 fw_log_2_host=%d set_eeprom=%d\n", __FUNCTION__, rvl, rve);
                         }
-                        /* P3 pre-init (mwx_init_hardware tail): MAC register init */
-                        (void)hwMacInit();
-                        /* P3 pre-init (mwx_preinit): enable deep sleep until ifnet up */
-                        rvDs1 = mcuSetDeepSleep(1);
+                        if (fHwType == MWX_HW_MT7925) {
+                            /* P10-4c: MT7925 scan/join path enabled; Connac2
+                             * MAC init/deep-sleep/pre-init commands are skipped
+                             * here (mwx7925PreInit runs after net80211 attach). */
+                            fMt7925BringupOnly = false;
+                            hwProp("MtkMt7925Bringup", "ok (fw+niccap; preinit pending)");
+                            XYLog("%s: MT7925 bringup: Connac2 pre-init skipped\n",
+                                  __FUNCTION__);
+                        } else {
+                            /* P3 pre-init (mwx_init_hardware tail): MAC register init */
+                            (void)hwMacInit();
+                            /* P3 pre-init (mwx_preinit): enable deep sleep until ifnet up */
+                            rvDs1 = mcuSetDeepSleep(1);
+                        }
                         /* P5: we drive all rings by polling (no ISR registered);
                          * mask WFDMA host interrupts and ack pending MCU_CMD so
                          * the device isn't left with an unserviced interrupt. */
@@ -2548,22 +2829,22 @@ attach(IOPCIDevice *device)
                                   __FUNCTION__, is, mc);
                         }
                     } else {
-                        XYLog("%s: P2 B7b unavailable: firmware load failed\n", __FUNCTION__);
+                        MTK_ERR("%s: P2 B7b unavailable: firmware load failed\n", __FUNCTION__);
                     }
                 } else {
-                    XYLog("%s: P2 B7a unavailable: RX fill failed\n", __FUNCTION__);
+                    MTK_ERR("%s: P2 B7a unavailable: RX fill failed\n", __FUNCTION__);
                 }
             } else {
-                XYLog("%s: P2 B6 unavailable: DMA init failed, unmapping BAR0\n", __FUNCTION__);
+                MTK_ERR("%s: P2 B6 unavailable: DMA init failed, unmapping BAR0\n", __FUNCTION__);
                 hwTeardown();
             }
         } else {
             hwProp("MtkWfsysRst", "unavailable:wfsys-reset-timeout");
-            XYLog("%s: P2 B4/B5 unavailable: wfsys reset timeout, unmapping BAR0\n", __FUNCTION__);
+            MTK_ERR("%s: P2 B4/B5 unavailable: wfsys reset timeout, unmapping BAR0\n", __FUNCTION__);
             hwTeardown();
         }
     } else {
-        XYLog("%s: P2 hwProbe unavailable, falling back to P1 stub behaviour\n", __FUNCTION__);
+        MTK_ERR("%s: P2 hwProbe unavailable, falling back to P1 stub behaviour\n", __FUNCTION__);
     }
 
     /* --- static 802.11 capabilities (legacy rates only in P1) --- */
@@ -2646,6 +2927,14 @@ attach(IOPCIDevice *device)
         IEEE80211_ADDR_COPY(ic->ic_myaddr, kMtkStubMac);
     mtk_stub_init_channels(ic, fHwType == MWX_HW_MT7922);
     if (fFwLoaded) {
+        if (fHwType == MWX_HW_MT7925) {
+            fMt7925BringupOnly = false;
+            fMt7925PreInitOk = (mwx7925PreInit(ic) == 0);
+            fScanReady = fMt7925PreInitOk;
+            hwProp("MtkMt7925Bringup",
+                   fScanReady ? "ok (fw+niccap+preinit; scanReady=1)" :
+                                "unavailable (preinit; scanReady=0)");
+        } else {
         /* P3 pre-init (mwx_init head): deep_sleep off, MAC enable, channel domain */
         int rvd0 = mcuSetDeepSleep(0);
         int rvme = mcuSetMacEnable(0, 1);
@@ -2706,6 +2995,7 @@ attach(IOPCIDevice *device)
         }
         XYLog("%s: P3 pre-init deep_sleep=%d/%d mac_enable=%d chan_dom=%d rate_txpower=%d\n",
               __FUNCTION__, rvDs1, rvd0, rvme, rvcd, rvrt);
+        }
     }
     ic->ic_ibss_chan = &ic->ic_channels[1];
     ic->ic_max_rssi = (u_int8_t)(-33 - MTK_MIN_DBM);   /* -33 .. -100 dBm range (67) */
@@ -2727,6 +3017,17 @@ attach(IOPCIDevice *device)
     fAuthTestTries = 0;
     fAuthRetryTick = 0;
     fCrashReported = false;
+    fCrashPending = false;
+    fInReinit = false;
+    fCrashReason = 0;
+    fCrashRecoveries = 0;
+    fMcuTimeouts = 0;
+    fMcuTimeoutStreak = 0;
+    fLastRecoverTick = 0;
+    fRecoverCall = NULL;
+    fShutdownLeaveCall = NULL;
+    fRecoverScheduled = false;
+    fDeferDisable = false;
     fPsReassert = false;
     fPsReassertCount = 0;
     fReconnecting = false;
@@ -2755,6 +3056,7 @@ attach(IOPCIDevice *device)
     fLastPortValid = false;
     fEvtLastDeauthN = 0;
     fEvtLastDisassocN = 0;
+    fRelWpaSig = 0xffffffffu;
     fRxRxd3More = fRxRxd3End = fRxWidxLast = 0;
     fScanStartTick = 0;
     fScanActive = false;
@@ -2834,6 +3136,10 @@ attach(IOPCIDevice *device)
     fCountryUpdates = 0;
     fCountryIeHits = 0;
     fCountryUpdated = 0;
+    memset(fOsCountry, 0, sizeof(fOsCountry));
+    memset(fMt7925Country, 0, sizeof(fMt7925Country));
+    fMt7925CountryPending = false;
+    fMt7925CountryChanges = 0;
     fRegSaveOk = 0;
     memset(fRegSave, 0, sizeof(fRegSave));
     memset(fAwSave, 0, sizeof(fAwSave));
@@ -2890,6 +3196,8 @@ attach(IOPCIDevice *device)
     memset(fRxEapolKind, 0, sizeof(fRxEapolKind));
     fRunDataRx = fRunBeaconRx = fRunProtRx = 0;
     fRunMgmtOther = fRunCtlRx = 0;
+    fRunBaseData = fRunBaseBeacon = fRunBaseProt = 0;
+    fRunBaseMgmtOther = fRunBaseCtl = fRunBaseNotMe = fRunBaseObss = 0;
     fRunSnapLen = 0;
     fRunSnapValid = 0;
     fRunSnapFc[0] = fRunSnapFc[1] = 0;
@@ -2951,6 +3259,8 @@ attach(IOPCIDevice *device)
      */
 
     fAttached = true;
+    if (fHwType == MWX_HW_MT7925 && fMt7925BringupOnly && fMt7925PreInitOk)
+        (void)mwx7925ScanTest(ic, false);
     XYLog("%s: net80211 attached (state %s, modecaps 0x%x, mac %02x:%02x:%02x:%02x:%02x:%02x)\n",
           __FUNCTION__, ieee80211_state_name[ic->ic_state], ic->ic_modecaps,
           ic->ic_myaddr[0], ic->ic_myaddr[1], ic->ic_myaddr[2],
@@ -3044,7 +3354,7 @@ enable(IONetworkInterface *netif)
         if (rvr != 0)
             rvr = hwResume();
         hwProp("MtkPmWake", rvr == 0 ? "ok-reinit" : "resume-failed");
-        if (rvr == 0)
+        if (rvr == 0 && fHwType != MWX_HW_MT7925)
             macApplyRtsThresh("resume");
     }
 #ifdef AIRPORT_WCL
@@ -3052,7 +3362,8 @@ enable(IONetworkInterface *netif)
      * suspended the firmware (hwSuspend), so MCU commands issued before
      * hwResume() would time out and leave DEV_INFO/OMAC on the factory MAC
      * (auth/assoc responses to the private MAC then fail). */
-    if (wclMacSync && fFwLoaded && !fSuspended) {
+    if (wclMacSync && fFwLoaded && !fSuspended &&
+        !(fHwType == MWX_HW_MT7925 && fMt7925BringupOnly)) {
         int rvme = mcuSetMacEnable(0, 1);
         int rvoff = mcuUniAddDev(false);
         int rvon = mcuUniAddDev(true);
@@ -3138,6 +3449,56 @@ waitLeaveTx(const char *tag, uint32_t maxMs, uint32_t txsBefore,
     XYLog("%s: %s\n", __FUNCTION__, dg);
 }
 
+/*
+ * System shutdown/restart leave (XNU systemWillShutdown -> controller):
+ * send DISASSOC + DEAUTH while the STA is still associated (both ACKed in
+ * ~1ms in RUN, same as power-off WCLleaveNetwork).  Without this the AP /
+ * mesh controller kept our private MAC's old session and the next boot's
+ * first several ASSOCs got no EAPOL M1 (AP DEAUTH r=2 after 3.1s, 8-11
+ * cycles); a clean Wi-Fi power-off before reboot produced 0 stale cycles.
+ */
+void MtkMwx::
+shutdownLeave()
+{
+    uint8_t bss[6];
+    uint32_t txs0, mgmt0, fail0, err0;
+
+    if (!fFwLoaded || !fDmaInited || fIc == NULL || fInReinit ||
+        fSuspended || fMcuCoredump > 0 ||
+        fIc->ic_opmode != IEEE80211_M_STA ||
+        fIc->ic_state != IEEE80211_S_RUN || fIc->ic_bss == NULL ||
+        fIc->ic_send_mgmt == NULL)
+        return;
+    memcpy(bss, fIc->ic_bss->ni_bssid, 6);
+    noteEvent("SHUT leave b=%02x%02x%02x", bss[0], bss[1], bss[2]);
+    markWclLeave();
+    txs0 = fTxsCount; mgmt0 = fTxMgmt; fail0 = fTxFail; err0 = fTxsErr;
+    (void)(*fIc->ic_send_mgmt)(fIc, fIc->ic_bss,
+                               IEEE80211_FC0_SUBTYPE_DISASSOC,
+                               IEEE80211_REASON_ASSOC_LEAVE, 0);
+    waitLeaveTx("SHUTDOWN dis", 80, txs0, mgmt0, fail0, err0);
+    if (fTxsCount == txs0) {
+        txs0 = fTxsCount; mgmt0 = fTxMgmt; fail0 = fTxFail; err0 = fTxsErr;
+        (void)(*fIc->ic_send_mgmt)(fIc, fIc->ic_bss,
+                                   IEEE80211_FC0_SUBTYPE_DISASSOC,
+                                   IEEE80211_REASON_ASSOC_LEAVE, 0);
+        waitLeaveTx("SHUTDOWN dis2", 80, txs0, mgmt0, fail0, err0);
+    }
+    IOSleep(10);
+    txs0 = fTxsCount; mgmt0 = fTxMgmt; fail0 = fTxFail; err0 = fTxsErr;
+    (void)(*fIc->ic_send_mgmt)(fIc, fIc->ic_bss,
+                               IEEE80211_FC0_SUBTYPE_DEAUTH,
+                               IEEE80211_REASON_AUTH_LEAVE, 0);
+    waitLeaveTx("SHUTDOWN dea", 80, txs0, mgmt0, fail0, err0);
+    if (fTxsCount == txs0) {
+        txs0 = fTxsCount; mgmt0 = fTxMgmt; fail0 = fTxFail; err0 = fTxsErr;
+        (void)(*fIc->ic_send_mgmt)(fIc, fIc->ic_bss,
+                                   IEEE80211_FC0_SUBTYPE_DEAUTH,
+                                   IEEE80211_REASON_AUTH_LEAVE, 0);
+        waitLeaveTx("SHUTDOWN dea2", 80, txs0, mgmt0, fail0, err0);
+    }
+}
+
 IOReturn MtkMwx::
 disable(IONetworkInterface *netif)
 {
@@ -3147,6 +3508,19 @@ disable(IONetworkInterface *netif)
     struct _ifnet *ifp = &fIc->ic_if;
     if (!(ifp->if_flags & IFF_UP)) {
         XYLog("%s: already down\n", __FUNCTION__);
+        return kIOReturnSuccess;
+    }
+    /* Called by airportd after our recovery's DRIVER_STOPPED notification
+     * while hwReinitFull() is still running on the recovery thread: never
+     * touch MCU/hwSuspend concurrently; record the request and let recovery
+     * finish, then airportd re-enables via enable(). */
+    if (fInReinit) {
+        noteEvent("DISABLE defer reinit");
+        ifp->if_flags &= ~IFF_UP;
+#ifdef AIRPORT_WCL
+        ifp->if_flags &= ~IFF_RUNNING;
+#endif
+        fDeferDisable = true;
         return kIOReturnSuccess;
     }
     ifp->if_flags &= ~IFF_UP;
@@ -3261,7 +3635,7 @@ get80211Controller()
     if (fIc == NULL) {
         fIc = (struct ieee80211com *)IOMallocZero(sizeof(struct ieee80211com));
         if (fIc == NULL) {
-            XYLog("%s: failed to allocate ieee80211com\n", __FUNCTION__);
+            MTK_ERR("%s: failed to allocate ieee80211com\n", __FUNCTION__);
             return NULL;
         }
         fIc->ic_state = IEEE80211_S_INIT;
@@ -3285,6 +3659,16 @@ getDriverController()
 void MtkMwx::
 free()
 {
+    if (fRecoverCall != NULL) {
+        thread_call_cancel(fRecoverCall);
+        thread_call_free(fRecoverCall);
+        fRecoverCall = NULL;
+    }
+    if (fShutdownLeaveCall != NULL) {
+        thread_call_cancel(fShutdownLeaveCall);
+        thread_call_free(fShutdownLeaveCall);
+        fShutdownLeaveCall = NULL;
+    }
     if (fTxLock != NULL) {
         IOLockFree(fTxLock);
         fTxLock = NULL;
@@ -3331,6 +3715,24 @@ getFirmwareCountryCode()
     if (fCountryIE[0] != '\0')
         return fCountryIE;
     return kMtkStubCountryCode;
+}
+
+/* P10-4m: OS/WCL setCOUNTRY_CODE -> remember normalized alpha-2; MT7925
+ * re-applies domain + CLC/SKU from pollRxMt7925 once it is safe. */
+void MtkMwx::
+setCountryCode(const char *cc)
+{
+    uint8_t norm[2];
+
+    if (cc == NULL || !mwx7925PwrNormalizeCountry(cc, norm))
+        return;
+    if (fOsCountry[0] == (char)norm[0] && fOsCountry[1] == (char)norm[1])
+        return;
+    fOsCountry[0] = (char)norm[0];
+    fOsCountry[1] = (char)norm[1];
+    fOsCountry[2] = '\0';
+    if (fHwType == MWX_HW_MT7925)
+        fMt7925CountryPending = true;
 }
 
 int16_t MtkMwx::
@@ -5000,6 +5402,8 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
                         fCountrySrc = (uint32_t)prio;
                         fCountryUpdates++;
                         fCountryUpdated = 1;
+                        if (fHwType == MWX_HW_MT7925)
+                            fMt7925CountryPending = true;
                     }
                 }
             }
@@ -5423,9 +5827,12 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
             rxInjectNet80211(fr, flen, chan, rssi_dbm, false, NULL);
         } else if (fInjectRx && type == IEEE80211_FC0_TYPE_DATA &&
                    fIc != NULL && fIc->ic_state == IEEE80211_S_RUN) {
+#ifdef MTK_DIAG
             uint64_t pt0 = mach_absolute_time();
+#endif
             rxInjectNet80211(fr, flen, chan, rssi_dbm,
                              fHwCrypto && hwdec, batch);
+#ifdef MTK_DIAG
             {
                 uint64_t pd = mach_absolute_time() - pt0;
                 if (pd > fRxParseDurMax)
@@ -5433,6 +5840,7 @@ rxParseFrame(const uint8_t *buf, uint32_t plen, uint32_t ring, struct mbuf_list 
                 fRxParseDurSum += pd;
                 fRxParseDurN++;
             }
+#endif
             fRxDataInjected++;
         }
     }
@@ -5451,13 +5859,16 @@ rxInjectNet80211(const uint8_t *fr, uint32_t flen, uint8_t chan, int rssi_dbm,
     struct mbuf_list *mlp = batch != NULL ? batch : &ml;
     mbuf_t m;
     int rssi_norm;
+#ifdef MTK_DIAG
     uint64_t bd0 = mach_absolute_time();
+#endif
 
     if (ic == NULL || fr == NULL || flen < sizeof(struct ieee80211_frame) ||
         flen > MT_RX_ASM_MAX) {
         fRxInjectFail++;
         return;
     }
+#ifdef MTK_DIAG
     {
         uint64_t at0 = mach_absolute_time();
         m = getController() != NULL ? getController()->allocatePacket((UInt32)flen) : NULL;
@@ -5468,30 +5879,43 @@ rxInjectNet80211(const uint8_t *fr, uint32_t flen, uint8_t chan, int rssi_dbm,
             fRxAllocDurSum += ad;
         }
     }
+#else
+    m = getController() != NULL ? getController()->allocatePacket((UInt32)flen) : NULL;
+#endif
     if (m == NULL) {
         fRxInjectFail++;
         return;
     }
     if (mbuf_data(m) != NULL && mbuf_len(m) >= flen) {
+#ifdef MTK_DIAG
         uint64_t ct0 = mach_absolute_time();
+#endif
         memcpy(mbuf_data(m), fr, flen);
+#ifdef MTK_DIAG
         fRxCopyDurSum += mach_absolute_time() - ct0;
         ct0 = mach_absolute_time();
+#endif
         mbuf_setdata(m, mbuf_data(m), flen);
         mbuf_pkthdr_setlen(m, flen);
         mbuf_setlen(m, flen);
+#ifdef MTK_DIAG
         fRxSetDurSum += mach_absolute_time() - ct0;
+#endif
     } else {
         /* Large frame (A-MSDU > 2 KB): allocatePacket returns a
          * multi-segment mbuf chain; copy through the chain. */
+#ifdef MTK_DIAG
         uint64_t ct0 = mach_absolute_time();
+#endif
         if (mbuf_copyback(m, 0, (size_t)flen, fr, MBUF_WAITOK) != 0) {
             mbuf_freem(m);
             fRxInjectFail++;
             return;
         }
         mbuf_pkthdr_setlen(m, flen);
+#ifdef MTK_DIAG
         fRxCopyDurSum += mach_absolute_time() - ct0;
+#endif
     }
 
     memset(&rxi, 0, sizeof(rxi));
@@ -5511,17 +5935,23 @@ rxInjectNet80211(const uint8_t *fr, uint32_t flen, uint8_t chan, int rssi_dbm,
             wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
         rxi.rxi_flags |= IEEE80211_RXI_HWDEC;
     }
+#ifdef MTK_DIAG
     {
         uint64_t bn0 = mach_absolute_time();
         ni = ieee80211_find_rxnode(ic, wh);
         fRxNodeDurSum += mach_absolute_time() - bn0;
     }
+#else
+    ni = ieee80211_find_rxnode(ic, wh);
+#endif
     if (ni == NULL) {
         mbuf_freem(m);
         fRxInjectFail++;
         return;
     }
+#ifdef MTK_DIAG
     fRxPrepDurSum += mach_absolute_time() - bd0;
+#endif
     /* In STA mode ieee80211_node_join_bss() copies the scan node into
      * ic->ic_bss, while management frames (e.g. ADDBA Request Action from
      * the AP) are looked up by BSSID in the scan tree and would be handled
@@ -5542,6 +5972,7 @@ rxInjectNet80211(const uint8_t *fr, uint32_t flen, uint8_t chan, int rssi_dbm,
             fActionBssFix++;
         }
     }
+#ifdef MTK_DIAG
     {
         uint64_t it0 = mach_absolute_time();
         ieee80211_inputm(&ic->ic_if, m, ni, &rxi, mlp);
@@ -5558,6 +5989,10 @@ rxInjectNet80211(const uint8_t *fr, uint32_t flen, uint8_t chan, int rssi_dbm,
         ieee80211_release_node(ic, ni);
         fRxRelDurSum += mach_absolute_time() - br0;
     }
+#else
+    ieee80211_inputm(&ic->ic_if, m, ni, &rxi, mlp);
+    ieee80211_release_node(ic, ni);
+#endif
     if (batch == NULL)
         if_input(&ic->ic_if, mlp);
     fRxInjected++;
@@ -5573,6 +6008,11 @@ int MtkMwx::
 mwxScanTest(struct ieee80211com *ic, bool leaveScan)
 {
     int rs, done = 0, t = 0, poll_iters = 0;
+
+    if (fHwType == MWX_HW_MT7925) {
+        hwProp("MtkHwScan", "skipped-mt7925");
+        return EIO;
+    }
     char ss[224];
     struct ieee80211_node *ni;
     char list[200];
@@ -5820,7 +6260,7 @@ mcuPollRing(MwxDmaQueue *q, MwxDmaBuf *b)
             d[p].buf0 = (uint32_t)(b->paddr + (uint64_t)p * MT_RX_BUF_SIZE);
             d[p].buf1 = 0;
             d[p].info = 0;
-            d[p].ctrl = htole32(MT_DMA_CTL_SD_LEN0(MT_RX_BUF_SIZE) | MT_DMA_CTL_LAST_SEC0);
+            d[p].ctrl = htole32(mtk_rx_desc_ctrl(fHwType, MT_RX_BUF_SIZE));
             __sync_synchronize();
             q->prod = (p + 1) % q->count;
             regWrite(q->regbase + MT_DMA_CPU_IDX, q->prod);
@@ -5832,30 +6272,166 @@ mcuPollRing(MwxDmaQueue *q, MwxDmaBuf *b)
             if (ptype < 16)
                 fMcuPtype[ptype]++;
             if (ptype == 0) {
-                mtkParseTxs(buf, plen);
+                if (fHwType != MWX_HW_MT7925)
+                    mtkParseTxs(buf, plen);
+                else
+                    (void)mwx7925HandleTxs(buf, plen, true);
             } else if (ptype == 6) {
-                if (fTxFreeRawLen == 0) {
-                    uint32_t rn = plen < sizeof(fTxFreeRaw) ? plen : (uint32_t)sizeof(fTxFreeRaw);
-                    memcpy(fTxFreeRaw, buf, rn);
-                    fTxFreeRawLen = plen;
+                if (fHwType != MWX_HW_MT7925) {
+                    if (fTxFreeRawLen == 0) {
+                        uint32_t rn = plen < sizeof(fTxFreeRaw) ? plen : (uint32_t)sizeof(fTxFreeRaw);
+                        memcpy(fTxFreeRaw, buf, rn);
+                        fTxFreeRawLen = plen;
+                    }
+                    mtkParseTxFree(buf, plen);
+                } else {
+                    (void)mwx7925HandleTxFree(buf, plen);
                 }
-                mtkParseTxFree(buf, plen);
             } else if (ptype == 7 && pflag == 0x1) {
                 /* PKT_TYPE_RX_EVENT with flag 1 = PKT_TYPE_NORMAL_MCU:
                  * an 802.11 frame on an MCU ring (same reclassification as
                  * Linux mt7921_queue_rx_skb). */
                 fMcuWanFrames++;
-                rxParseFrame(buf, plen, q->regbase, NULL);
+                if (fHwType != MWX_HW_MT7925)
+                    rxParseFrame(buf, plen, q->regbase, NULL);
+                else
+                    (void)mwx7925HandleRxPacket(buf, plen);
             } else if (ptype == 7) {
                 fMcuEvCount++;
             } else if (ptype == 2 || ptype == 8) {
                 fMcuWanFrames++;
-                rxParseFrame(buf, plen, q->regbase, NULL);
+                if (fHwType != MWX_HW_MT7925)
+                    rxParseFrame(buf, plen, q->regbase, NULL);
+                else
+                    (void)mwx7925HandleRxPacket(buf, plen);
             } else {
                 fMcuOtherPkts++;
             }
         }
-        if (plen >= MTK_MCU_RXD_SIZE + sizeof(struct mtk_mcu_rxd) &&
+        if (fHwType == MWX_HW_MT7925 && plen <= MT_RX_BUF_SIZE &&
+            plen >= MWX7925_MCU_RX_MIN_ROUTE_BYTES &&
+            ptype == 7 && pflag != 0x1) {
+            /* P10-2r: Connac3 MCU event/response path.
+             * Layout: [32-byte HW rxd (8 dwords)][12-byte mcu_rxd][payload],
+             * prefix 44 bytes; patch sem/finish responses may be as short as
+             * 41 bytes (result byte at offset 40).  Parsing follows
+             * Linux mt7925_mcu_parse_response via Mwx7925McuRx.h. */
+            struct Mwx7925McuRxFrameInfo fi;
+            if (mwx7925McuRxClassify(buf, plen, &fi)) {
+                fEidHist[fi.eid]++;
+                fExtHist[fi.extEid]++;
+                if (fi.eid == 0x00) {
+                    if (fEid0Count == 0) {
+                        uint32_t n0 = plen > sizeof(fEid0Buf) ?
+                            (uint32_t)sizeof(fEid0Buf) : plen;
+                        memcpy(fEid0Buf, buf, n0);
+                        fEid0Len = plen;
+                        fEid0Ring = q->regbase;
+                    }
+                    fEid0Count++;
+                }
+                if (fi.eid == MCU_EVENT_SCAN_DONE ||
+                    fi.eid == MCU_EVENT_SCHED_SCAN_DONE ||
+                    fi.eid == MCU_UNI_EVENT_SCAN_DONE) {
+                    if (fScanDoneCount == 0) {
+                        uint32_t nn = plen > sizeof(fScanDoneHdr) ?
+                            (uint32_t)sizeof(fScanDoneHdr) : plen;
+                        memcpy(fScanDoneHdr, buf, nn);
+                        fScanDoneLen = plen;
+                    }
+                    fScanDoneCount++;
+                    fScanDoneEid = fi.eid;
+                    {
+                        struct Mwx7925ScanDoneInfo sdi;
+                        if (mwx7925ParseScanDoneEvent(buf, plen, &sdi)) {
+                            if (sdi.hasBasic) {
+                                fMt7925ScanBeacons = sdi.beaconScanNum;
+                                fMt7925ScanSeqDone = sdi.seqNum;
+                            }
+                        }
+                    }
+                    fMt7925ScanDone = true;
+                    fMt7925ScanDones++;
+                }
+                if (fi.eid == MWX7925_MCU_UNI_EVENT_HIF_CTRL) {
+                    struct Mwx7925HifCtrlEvent he;
+                    if (mwx7925ParseHifCtrlEvent(buf, plen, &he) &&
+                        he.found) {
+                        fMt7925HifEvents++;
+                        if (he.suspend)
+                            fMt7925HifIdle = 1;
+                        else
+                            fMt7925HifResumed = 1;
+                    }
+                }
+                if (!fMcuDbgSet) {
+                    memcpy(fMcuDbgHdr, buf + MWX7925_MCU_RXD_BASE_SIZE,
+                           sizeof(fMcuDbgHdr));
+                    fMcuDbgLen = plen;
+                    fMcuDbgSet = true;
+                }
+                if (fi.eid == 0xf0) {
+                    if (fMcuCoredump == 0 && fFwLoaded && fDmaInited &&
+                        !fInReinit && !fCrashPending) {
+                        fCrashPending = true;
+                        fCrashReason = 1;
+                        noteEvent("FWCD st=%u scan=%u a=%u",
+                                  fIc ? (unsigned)fIc->ic_state : 9u,
+                                  fScanActive ? 1u : 0u,
+                                  (unsigned)fInNewState);
+                    }
+                    fMcuCoredump++;
+                }
+                if (!fi.unsolicited && fi.seq != 0 && fi.seq < 16 &&
+                    fi.eid != 0xf0 &&
+                    fi.eid != MCU_EVENT_SCAN_DONE &&
+                    fi.eid != MCU_EVENT_SCHED_SCAN_DONE &&
+                    fMcuWaitCmd[fi.seq] != 0 &&
+                    fMcuWaitDone[fi.seq] == 0) {
+                    struct Mwx7925McuRxOutcome ro;
+                    int pr = mwx7925McuParseResponse(fMcuWaitCmd[fi.seq],
+                                                     fi.seq, buf, plen,
+                                                     false, &ro);
+                    if (pr != MWX7925_MCU_RX_EAGAIN) {
+                        uint8_t s = fi.seq;
+                        if (pr == MWX7925_MCU_RX_OK) {
+                            if (ro.hasPatchRet)
+                                fMcuWaitInt[s] = ro.patchRet;
+                            else if (ro.hasUniStatus)
+                                fMcuWaitInt[s] = ro.uniStatus;
+                            else
+                                fMcuWaitInt[s] = 0;
+                            if (ro.payloadLen > 0 &&
+                                ro.payloadOffset >= MWX7925_MCU_RX_MIN_ROUTE_BYTES &&
+                                ro.payloadOffset + ro.payloadLen <= plen) {
+                                uint32_t rn_len = ro.payloadLen;
+                                uint32_t rn = rn_len > sizeof(fMcuWaitRsp[s]) ?
+                                    (uint32_t)sizeof(fMcuWaitRsp[s]) : rn_len;
+                                uint32_t cp = rn_len > sizeof(fMcuRespBuf) ?
+                                    (uint32_t)sizeof(fMcuRespBuf) : rn_len;
+                                memcpy(fMcuRespBuf, buf + ro.payloadOffset, cp);
+                                fMcuRespLen = cp;
+                                memcpy(fMcuWaitRsp[s], buf + ro.payloadOffset, rn);
+                                fMcuWaitRspLen[s] = (uint8_t)rn;
+                            } else {
+                                fMcuRespLen = 0;
+                                fMcuWaitRspLen[s] = 0;
+                            }
+                            fMcuWaitErr[s] = 0;
+                            fMcuWaitDone[s] = 1;
+                        } else {
+                            fMcuWaitErr[s] = (pr == MWX7925_MCU_RX_EINVAL) ?
+                                EINVAL : EIO;
+                            fMcuWaitInt[s] = 0;
+                            fMcuRespLen = 0;
+                            fMcuWaitRspLen[s] = 0;
+                            fMcuWaitDone[s] = 1;
+                        }
+                    }
+                }
+            }
+        } else if (fHwType != MWX_HW_MT7925 &&
+                   plen >= MTK_MCU_RXD_SIZE + sizeof(struct mtk_mcu_rxd) &&
             plen <= MT_RX_BUF_SIZE && ptype == 7 && pflag != 0x1) {
             /* Layout (Linux mt76_connac2_mcu_rxd / OpenBSD mwx_mcu_rxd):
              * [24-byte HW rxd (6 dwords)][12-byte mcu_rxd][tlv payload].
@@ -5910,6 +6486,15 @@ mcuPollRing(MwxDmaQueue *q, MwxDmaBuf *b)
             if (rxd->eid == 0xf0) {
                 /* MCU_EVENT_COREDUMP: firmware exception dump; never treat
                  * it as a command response (its payload is arbitrary). */
+                if (fMcuCoredump == 0 && fFwLoaded && fDmaInited &&
+                    !fInReinit && !fCrashPending) {
+                    fCrashPending = true;
+                    fCrashReason = 1;
+                    noteEvent("FWCD st=%u scan=%u a=%u",
+                              fIc ? (unsigned)fIc->ic_state : 9u,
+                              fScanActive ? 1u : 0u,
+                              (unsigned)fInNewState);
+                }
                 fMcuCoredump++;
             }
             if (rxd->seq != 0 && rxd->seq < 16 &&
@@ -5973,10 +6558,34 @@ mcuSendCmd(uint32_t cmd, const void *data, size_t len)
         seq = ++fMcuSeq & 0x0f;
     fMcuWaitDone[seq] = 0;
     fMcuWaitInt[seq] = 0;
+    fMcuWaitErr[seq] = 0;
     fMcuWaitCmd[seq] = cmd;
     fMcuWaitRspLen[seq] = 0;
     memset(fMcuWaitRsp[seq], 0, sizeof(fMcuWaitRsp[seq]));
     fMcuRespLen = 0;
+
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-2r: Connac3 MCU TXD.  TXD1 uses HDR_FORMAT_CMD at bits 15:14
+         * (1<<14) without Connac2 LONG_FORMAT bit31; UNI option follows
+         * mwx7925McuUniOption() (QUERY_ACK/EXT_ACK, ACK clear for
+         * HIF_CTRL/CHIP_CONFIG, TESTMODE 0x2/0x6). */
+        uint8_t txdBuf[MWX7925_MCU_TXD_SIZE];   /* 64B max (UNI 48B) */
+        uint32_t txdLen;
+        if (cmd & MWX7925_MCU_CMD_UNI_BIT) {
+            if (len > 0xffffu - MWX7925_MCU_UNI_TXD_SIZE)
+                return EIO;
+            txdLen = MWX7925_MCU_UNI_TXD_SIZE;
+            mwx7925McuFillUniTxd(txdBuf, cmd, (uint16_t)len, seq);
+        } else {
+            if (len > 0xffffu - MWX7925_MCU_TXD_SIZE)
+                return EIO;
+            txdLen = MWX7925_MCU_TXD_SIZE;
+            mwx7925McuFillTxd(txdBuf, cmd, (uint16_t)len, seq);
+        }
+        if (!txRingSend(&fDmaTxMcu, txdBuf, txdLen, data, len))
+            return EIO;
+        return seq;
+    }
 
     if (cmd & MCU_CMD_FIELD_UNI) {
         /* Unified command descriptor: struct mwx_uni_txd (48 bytes) */
@@ -6033,6 +6642,24 @@ mcuSendCmd(uint32_t cmd, const void *data, size_t len)
 }
 
 int MtkMwx::
+mcuSendCmdNoWait(uint32_t cmd, const void *data, size_t len)
+{
+    int seq = mcuSendCmd(cmd, data, len);
+
+    if (seq >= 0 && seq < 16) {
+        /* No-wait commands (e.g. MT7925 NIC_POWER_CTRL restart) must not
+         * leave a pending wait slot: responses are not expected and a later
+         * mcuSendCmd must not reuse the stale slot. */
+        fMcuWaitCmd[seq] = 0;
+        fMcuWaitDone[seq] = 0;
+        fMcuWaitInt[seq] = 0;
+        fMcuWaitErr[seq] = 0;
+        fMcuWaitRspLen[seq] = 0;
+    }
+    return seq;
+}
+
+int MtkMwx::
 mcuWaitResp(uint8_t seq, uint32_t *val, int timeoutMs)
 {
     int t;
@@ -6041,8 +6668,14 @@ mcuWaitResp(uint8_t seq, uint32_t *val, int timeoutMs)
         mcuPollRx();
         pollIrqAck();
         if (fMcuWaitDone[seq]) {
+            int werr;
             fMcuWaitDone[seq] = 0;
             fMcuWaitCmd[seq] = 0;
+            werr = fMcuWaitErr[seq];
+            fMcuWaitErr[seq] = 0;
+            fMcuTimeoutStreak = 0;
+            if (werr != 0)
+                return werr;
             if (val != NULL)
                 *val = fMcuWaitInt[seq];
             return 0;
@@ -6050,6 +6683,19 @@ mcuWaitResp(uint8_t seq, uint32_t *val, int timeoutMs)
         IODelay(500);
     }
     fMcuWaitCmd[seq] = 0;
+    fMcuWaitErr[seq] = 0;
+    if (!fInReinit && !fSuspended && fFwLoaded && fDmaInited) {
+        fMcuTimeouts++;
+        fMcuTimeoutStreak++;
+        if (!fCrashPending && (fMcuCoredump > 0 || fMcuTimeoutStreak >= 2)) {
+            fCrashPending = true;
+            fCrashReason = fMcuCoredump > 0 ? 1 : 3;
+            noteEvent("MCUTO n=%u st=%u cd=%u",
+                      (unsigned)fMcuTimeoutStreak,
+                      fIc ? (unsigned)fIc->ic_state : 9u,
+                      (unsigned)fMcuCoredump);
+        }
+    }
     return ETIMEDOUT;
 }
 
@@ -6074,6 +6720,18 @@ mcuSemCtrl(bool get)
 
     if (rv != 0)
         return rv;
+    if (fHwType == MWX_HW_MT7925) {
+        /* Connac3 patch semaphore result byte:
+         * get: 1 = PATCH_IS_DL (already downloaded, skip patch work),
+         *      2 = PATCH_NOT_DL_SEM_SUCCESS -> 0, else EAGAIN;
+         * release: 3 = PATCH_REL_SEM_SUCCESS -> 0, else EAGAIN. */
+        if (get) {
+            if (sem == 1)
+                return 1;
+            return (sem == 2) ? 0 : EAGAIN;
+        }
+        return (sem == 3) ? 0 : EAGAIN;
+    }
     if (get)
         return (sem == 2) ? 0 : (sem == 1 ? -1 : EAGAIN);   /* PATCH_NOT_DL_SEM_SUCCESS */
     return (sem == 3) ? 0 : EAGAIN;                          /* PATCH_REL_SEM_SUCCESS */
@@ -6085,6 +6743,11 @@ mcuInitDownload(uint32_t addr, uint32_t len, uint32_t mode)
     uint32_t req[3];
     uint32_t cmd;
 
+    if (fHwType == MWX_HW_MT7925) {
+        uint8_t r8[12];
+        mwx7925FwFillInitDownloadReq(r8, addr, len, mode);
+        return mcuSendWait(mwx7925FwInitDownloadCmd(addr), r8, sizeof(r8), NULL);
+    }
     req[0] = htole32(addr);
     req[1] = htole32(len);
     req[2] = htole32(mode);
@@ -6098,6 +6761,27 @@ mcuSendFirmware(const uint8_t *data, size_t len, size_t maxLen)
 {
     while (len > 0) {
         size_t cur = len > maxLen ? maxLen : len;
+        if (!txRingSend(&fDmaTxFwdl, NULL, 0, data, cur))
+            return EIO;
+        data += cur;
+        len -= cur;
+    }
+    return 0;
+}
+
+int MtkMwx::
+mcuSendFirmwareMt7925(const uint8_t *data, size_t len, size_t maxLen)
+{
+    /* FW_SCATTER chunks are raw frames on the FWDL ring (no TXD, no wait),
+     * but Linux mt7925_mcu_fill_message still advances the MCU sequence
+     * counter for every message, matching WTLWireless sendScatter(). */
+    if (maxLen == 0)
+        return EINVAL;
+    while (len > 0) {
+        size_t cur = len > maxLen ? maxLen : len;
+        fMcuSeq = (uint8_t)((fMcuSeq + 1) & 0x0f);
+        if (fMcuSeq == 0)
+            fMcuSeq = (uint8_t)((fMcuSeq + 1) & 0x0f);
         if (!txRingSend(&fDmaTxFwdl, NULL, 0, data, cur))
             return EIO;
         data += cur;
@@ -6140,11 +6824,77 @@ mcuGetNicCapability()
     char diag[96];
 
     hwProp("MtkNicCap", "probing");
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-2t: Connac3 NIC capability via UNI CHIP_CONFIG/NIC_CAPA,
+         * matching Linux mt7925_mcu_get_nic_capability / WTLWireless
+         * MtkScan.cpp (ev + 44) / mt7925-macos itlmt7925_m3.cpp. */
+        uint8_t req[8];
+        struct Mwx7925NicCapInfo cap;
+
+        mwx7925CapFillNicCapaReq(req);
+        rv = mcuSendWait(MWX7925_MCU_UNI_CMD_CHIP_CONFIG, req, sizeof(req), NULL);
+        if (rv != 0) {
+            snprintf(diag, sizeof(diag), "unavailable:send(%d)", rv);
+            hwProp("MtkNicCap", diag);
+            MTK_ERR("%s: MT7925 NIC_CAPA send failed (%d)\n", __FUNCTION__, rv);
+            return rv;
+        }
+        if (!mwx7925ParseNicCap(fMcuRespBuf, fMcuRespLen, &cap)) {
+            snprintf(diag, sizeof(diag), "unavailable:short(%u)",
+                     (unsigned)fMcuRespLen);
+            hwProp("MtkNicCap", diag);
+            XYLog("%s: MT7925 NIC_CAPA short response (%u bytes)\n",
+                  __FUNCTION__, (unsigned)fMcuRespLen);
+            return EINVAL;
+        }
+        if (cap.hasMacAddr) {
+            memcpy(fRealMac, cap.macAddr, 6);
+            fHaveMac = true;
+        }
+        if (cap.hasPhy) {
+            fNicNss = cap.nss;
+            fNicHwPath = cap.hwPath;
+        }
+        if (fHaveMac) {
+            snprintf(diag, sizeof(diag), "%02x:%02x:%02x:%02x:%02x:%02x",
+                     fRealMac[0], fRealMac[1], fRealMac[2],
+                     fRealMac[3], fRealMac[4], fRealMac[5]);
+            hwProp("MtkMac", diag);
+            snprintf(diag, sizeof(diag), "ok (n=%u nss=%u path=0x%x)",
+                     (unsigned)cap.tlvCount, (unsigned)fNicNss,
+                     (unsigned)fNicHwPath);
+            hwProp("MtkNicCap", diag);
+            {
+                char extd[128];
+                snprintf(extd, sizeof(extd),
+                         "6g=%u/%u he=%u eht=%u ant=0x%x chip=%016llx eml=0x%x trunc=%u",
+                         (unsigned)cap.has6g, (unsigned)cap.sixG,
+                         (unsigned)cap.he, (unsigned)cap.eht,
+                         (unsigned)cap.antennaMask,
+                         (unsigned long long)cap.chipCap,
+                         (unsigned)cap.emlCap, (unsigned)cap.truncated);
+                hwProp("MtkNicCapExt", extd);
+            }
+            XYLog("%s: MT7925 NIC cap ok: MAC %02x:%02x:%02x:%02x:%02x:%02x nss=%u hw_path=0x%x tlvs=%u trunc=%u\n",
+                  __FUNCTION__, fRealMac[0], fRealMac[1], fRealMac[2],
+                  fRealMac[3], fRealMac[4], fRealMac[5],
+                  (unsigned)fNicNss, (unsigned)fNicHwPath,
+                  (unsigned)cap.tlvCount, (unsigned)cap.truncated);
+            return 0;
+        }
+        snprintf(diag, sizeof(diag), "unavailable:no-mac(n=%u len=%u)",
+                 (unsigned)cap.tlvCount, (unsigned)fMcuRespLen);
+        hwProp("MtkNicCap", diag);
+        XYLog("%s: MT7925 NIC_CAPA: no MAC TLV (n=%u len=%u trunc=%u)\n",
+              __FUNCTION__, (unsigned)cap.tlvCount,
+              (unsigned)fMcuRespLen, (unsigned)cap.truncated);
+        return ENOENT;
+    }
     rv = mcuSendWait(MCU_CE_CMD_GET_NIC_CAPAB, NULL, 0, NULL);
     if (rv != 0) {
         snprintf(diag, sizeof(diag), "unavailable:send(%d)", rv);
         hwProp("MtkNicCap", diag);
-        XYLog("%s: GET_NIC_CAPAB failed (%d)\n", __FUNCTION__, rv);
+        MTK_ERR("%s: GET_NIC_CAPAB failed (%d)\n", __FUNCTION__, rv);
         return rv;
     }
     if (fMcuRespLen < 4) {
@@ -6209,6 +6959,15 @@ mcuGetNicCapability()
 int MtkMwx::
 mcuFwLog2Host(uint8_t ctrl)
 {
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-2t: UNI WSYS_CONFIG/FW_LOG_CTRL (12B), wait for response
+         * (Linux mt7925_mcu_fw_log_2_host / WTLWireless uniCmd). */
+        uint8_t req[12];
+        if (!mwx7925CfgBuildFwLog2Host(req, sizeof(req), ctrl, 0))
+            return EINVAL;
+        return mcuSendWait(MWX7925_MCU_UNI_CMD_WSYS_CONFIG, req,
+                           sizeof(req), NULL);
+    }
     uint8_t req[4] = { ctrl, 0, 0, 0 };
     int seq = mcuSendCmd(MCU_CE_CMD_FWLOG_2_HOST, req, sizeof(req));
     return seq < 0 ? EIO : 0;
@@ -6217,8 +6976,1680 @@ mcuFwLog2Host(uint8_t ctrl)
 int MtkMwx::
 mcuSetEeprom()
 {
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-2t: UNI EFUSE_CTRL/EFUSE_BUFFER_MODE (12B, eeprom=efuse whole),
+         * Linux mt7925_mcu_set_eeprom / WTLWireless MtkScan.cpp. */
+        uint8_t req[12];
+        if (!mwx7925CfgBuildEepromMode(req, sizeof(req)))
+            return EINVAL;
+        return mcuSendWait(MWX7925_MCU_UNI_CMD_EFUSE_CTRL, req,
+                           sizeof(req), NULL);
+    }
     uint8_t req[4] = { EE_MODE_EFUSE, EE_FORMAT_WHOLE, 0, 0 };
     return mcuSendWait(MCU_EXT_CMD_EFUSE_BUFFER_MODE, req, sizeof(req), NULL);
+}
+
+/*
+ * P10-4j: MT7925 EFUSE_CTRL query (Linux mt7925_mcu_read_eeprom): 32-byte
+ * request {rsv[4], tag=1, len=28, addr(aligned16), valid=0, data[16]} sent
+ * with QUERY bit; response payload (after 44-byte RXD) is
+ * {rsv[4], tag, len, ver, addr, valid, size, magic, type, rsv1[4], data[32]}.
+ */
+int MtkMwx::
+mcuFwEfuseReadMt7925(uint32_t off, uint8_t *val)
+{
+    uint8_t req[32];
+    uint32_t addr = off & ~15u;
+    uint32_t raddr, valid;
+    uint16_t tag;
+    int rv;
+
+    if (fHwType != MWX_HW_MT7925 || val == NULL)
+        return EINVAL;
+    memset(req, 0, sizeof(req));
+    mwx7925PutLe16(req + 4, 1u);
+    mwx7925PutLe16(req + 6, (uint16_t)(sizeof(req) - 4u));
+    mwx7925PutLe32(req + 8, addr);
+    rv = mcuSendWait(MWX7925_MCU_UNI_CMD_EFUSE_CTRL |
+                     MWX7925_MCU_CMD_QUERY_BIT, req, sizeof(req), NULL);
+    if (rv != 0)
+        return rv;
+    if (fMcuRespLen < 48u + 16u)
+        return EIO;
+    tag = (uint16_t)(fMcuRespBuf[4] | ((uint16_t)fMcuRespBuf[5] << 8));
+    raddr = (uint32_t)fMcuRespBuf[12] |
+            ((uint32_t)fMcuRespBuf[13] << 8) |
+            ((uint32_t)fMcuRespBuf[14] << 16) |
+            ((uint32_t)fMcuRespBuf[15] << 24);
+    valid = (uint32_t)fMcuRespBuf[16] |
+            ((uint32_t)fMcuRespBuf[17] << 8) |
+            ((uint32_t)fMcuRespBuf[18] << 16) |
+            ((uint32_t)fMcuRespBuf[19] << 24);
+    if ((tag != 1u && tag != 2u) || raddr != addr || valid == 0u)
+        return EIO;
+    *val = fMcuRespBuf[48u + (off & 15u)];
+    return 0;
+}
+
+int MtkMwx::
+mcuPwrSendMt7925(const uint8_t *req, uint32_t len)
+{
+    if (fHwType != MWX_HW_MT7925 || req == NULL || len == 0u)
+        return EINVAL;
+    return mcuSendWait(MWX7925_MCU_UNI_CMD(MWX7925_PWR_UNI_SET_POWER_LIMIT),
+                       req, len, NULL);
+}
+
+/*
+ * P10-4k: read an ACPI integer-array table (MTDS dynamic SAR / MTGS geo
+ * offsets) from the Wi-Fi PCI device's ACPI scope (mt7925-macos acpiTable).
+ * Returns element count or -1 when unavailable.
+ */
+int MtkMwx::
+mwx7925ReadAcpiTable(const char *name, uint8_t *out, uint32_t max)
+{
+    OSString *path;
+    IORegistryEntry *e;
+    IOACPIPlatformDevice *adev;
+    OSObject *res = NULL;
+    int n = -1;
+
+    if (fPciDev == NULL || name == NULL || out == NULL || max == 0u)
+        return -1;
+    path = OSDynamicCast(OSString, fPciDev->getProperty("acpi-path"));
+    if (path == NULL)
+        return -1;
+    e = IORegistryEntry::fromPath(path->getCStringNoCopy());
+    adev = OSDynamicCast(IOACPIPlatformDevice, e);
+    if (adev != NULL && adev->evaluateObject(name, &res) == kIOReturnSuccess) {
+        OSArray *a = OSDynamicCast(OSArray, res);
+        if (a != NULL && a->getCount() <= max) {
+            n = (int)a->getCount();
+            for (int i = 0; i < n; i++) {
+                OSNumber *v = OSDynamicCast(OSNumber, a->getObject((unsigned)i));
+                if (v == NULL) {
+                    n = -1;
+                    break;
+                }
+                out[i] = (uint8_t)v->unsigned32BitValue();
+            }
+        }
+    }
+    if (res != NULL)
+        res->release();
+    if (e != NULL)
+        e->release();
+    return n;
+}
+
+/*
+ * P10-4m: pick the MT7925 country (ISO alpha-2): boot-arg mtk7922_cc >
+ * OS/WCL setCOUNTRY_CODE > AP 802.11d Country IE > "US" default.
+ */
+void MtkMwx::
+mwx7925CountrySelect(char out[3], const char **srcOut)
+{
+    char boot[4];
+    uint8_t norm[2];
+    const char *src = "default";
+
+    if (out == NULL)
+        return;
+    out[0] = 'U';
+    out[1] = 'S';
+    out[2] = '\0';
+    memset(boot, 0, sizeof(boot));
+    if (PE_parse_boot_argn("mtk7922_cc", boot, 3) && boot[0] != '\0' &&
+        mwx7925PwrNormalizeCountry(boot, norm)) {
+        out[0] = (char)norm[0];
+        out[1] = (char)norm[1];
+        src = "bootarg";
+    } else if (fOsCountry[0] != '\0' &&
+               mwx7925PwrNormalizeCountry(fOsCountry, norm)) {
+        out[0] = (char)norm[0];
+        out[1] = (char)norm[1];
+        src = "os";
+    } else if (fCountryIE[0] != '\0' &&
+               mwx7925PwrNormalizeCountry(fCountryIE, norm)) {
+        out[0] = (char)norm[0];
+        out[1] = (char)norm[1];
+        src = "ap-ie";
+    }
+    if (srcOut != NULL)
+        *srcOut = src;
+}
+
+/*
+ * P10-4m: send UNI SET_DOMAIN_INFO for the selected/requested country using
+ * WTLWireless domainChannels: FCC keeps US set; elsewhere adds 12/13 and
+ * makes 149-165 passive (DFS passive+radar everywhere).
+ */
+int MtkMwx::
+mwx7925DomainSetup(const char *ccArg)
+{
+    uint8_t dom[16 + 40 * 8];
+    struct Mwx7925ChanDomainArgs da;
+    struct Mwx7925ChanDomainChan ch2[13];
+    struct Mwx7925ChanDomainChan ch5[25];
+    uint8_t c2[13], f2[13], c5[25], f5[25];
+    uint8_t n2 = 0, n5 = 0;
+    uint8_t norm[2];
+    char cc[3] = { 'U', 'S', '\0' };
+    const char *src = "arg";
+    int32_t dlen;
+    int rv = -1;
+    int fcc;
+    uint32_t i, n;
+    char prop[128];
+
+    if (fHwType != MWX_HW_MT7925)
+        return -1;
+    if (ccArg != NULL) {
+        if (mwx7925PwrNormalizeCountry(ccArg, norm)) {
+            cc[0] = (char)norm[0];
+            cc[1] = (char)norm[1];
+        }
+    } else {
+        mwx7925CountrySelect(cc, &src);
+    }
+    n = mwx7925PwrDomainChannels((const uint8_t *)cc, c2, f2, c5, f5,
+                                 &n2, &n5);
+    memset(ch2, 0, sizeof(ch2));
+    memset(ch5, 0, sizeof(ch5));
+    for (i = 0; i < n2 && i < 13u; i++) {
+        ch2[i].hwValue = c2[i];
+        ch2[i].flags = f2[i];
+    }
+    for (i = 0; i < n5 && i < 25u; i++) {
+        ch5[i].hwValue = c5[i];
+        ch5[i].flags = f5[i];
+    }
+    memset(&da, 0, sizeof(da));
+    da.alpha2[0] = (uint8_t)cc[0];
+    da.alpha2[1] = (uint8_t)cc[1];
+    da.alpha2[2] = 0;
+    da.alpha2[3] = 0;
+    da.bw2g = 0; da.bw5g = 3; da.bw6g = 3;
+    da.count2g = n2; da.count5g = n5; da.count6g = 0;
+    da.ch2g = ch2; da.ch5g = ch5; da.ch6g = NULL;
+    dlen = mwx7925ChanDomainBuild(dom, sizeof(dom), &da);
+    if (dlen > 0)
+        rv = mcuSendWait(MWX7925_MCU_UNI_CMD_SET_DOMAIN_INFO, dom,
+                         (size_t)dlen, NULL);
+    fcc = mwx7925PwrFccCountry((const uint8_t *)cc) ? 1 : 0;
+    if (rv == 0)
+        snprintf(prop, sizeof(prop), "ok cc=%s %uch fcc=%d src=%s",
+                 cc, (unsigned)n, fcc, src);
+    else
+        snprintf(prop, sizeof(prop), "unavailable:%d cc=%s %uch fcc=%d src=%s",
+                 rv, cc, (unsigned)n, fcc, src);
+    hwProp("MtkMt7925Domain", prop);
+    return rv;
+}
+
+/*
+ * P10-4j: best-effort CLC + SKU TX power setup (Linux mt7925_mcu_set_clc /
+ * mt7925_mcu_set_rate_txpower; mt7925-macos itlmt7925_pwr.cpp).  Failures
+ * are reported in MtkMt7925Pwr and never block scan/join.
+ */
+int MtkMwx::
+mwx7925PwrSetup()
+{
+    static const uint8_t ch2[] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14
+    };
+    static const uint8_t ch5[] = {
+        36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64,
+        100, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122,
+        124, 126, 128, 132, 134, 136, 138, 140, 142, 144, 149, 151,
+        153, 155, 157, 159, 161, 165, 167
+    };
+    static uint8_t clcreq[MWX7925_PWR_CLC_REQ_HDR_BYTES +
+                           MWX7925_PWR_CLC_MAX_SEGMENT];
+    static uint8_t batch[MWX7925_PWR_SKU_HEADER_BYTES +
+                         MWX7925_PWR_SKU_BATCH_MAX * MWX7925_PWR_SKU_ENTRY_BYTES];
+    const uint8_t cc00[2] = { '0', '0' };
+    char selcc[3];
+    const char *selSrc = "default";
+    uint8_t ccSel[2];
+    uint8_t enc = 0;
+    int rvEnc, clcOk = 0, clcTried = 0, skuOk = 0, skuTried = 0;
+    int8_t sarPwr[MWX7925_PWR_SAR_RANGES];
+    uint8_t dynTbl[128], geoTbl[128];
+    int dynVer = 0, geoVer = 0;
+    char dg[160];
+
+    if (fHwType != MWX_HW_MT7925)
+        return 0;
+    hwProp("MtkMt7925Pwr", "probing");
+    mwx7925CountrySelect(selcc, &selSrc);
+    ccSel[0] = (uint8_t)selcc[0];
+    ccSel[1] = (uint8_t)selcc[1];
+    {
+        int dl = mwx7925ReadAcpiTable("MTDS", dynTbl, sizeof(dynTbl));
+        int gl = mwx7925ReadAcpiTable("MTGS", geoTbl, sizeof(geoTbl));
+        mwx7925PwrParseSar(dynTbl, dl, geoTbl, gl, sarPwr, &dynVer, &geoVer);
+        if (dynVer != 0) {
+            snprintf(dg, sizeof(dg),
+                     "v%d/%d 2g=%d 5g=%d,%d,%d,%d 6g=%d",
+                     dynVer, geoVer, (int)sarPwr[0], (int)sarPwr[1],
+                     (int)sarPwr[2], (int)sarPwr[3], (int)sarPwr[4],
+                     (int)sarPwr[5]);
+            hwProp("MtkMt7925Sar", dg);
+        } else {
+            hwProp("MtkMt7925Sar",
+                   dl < 0 && gl < 0 ? "none (no MTDS/MTGS)" :
+                   "none (fallback ceiling 40)");
+        }
+    }
+    rvEnc = mcuFwEfuseReadMt7925(0xa71u, &enc);
+    if (rvEnc != 0) {
+        snprintf(dg, sizeof(dg), "unavailable:efuse(%d)", rvEnc);
+        hwProp("MtkMt7925Pwr", dg);
+        return 0;
+    }
+    enc &= 3u;
+    if (fMt7925Clc == NULL || fMt7925ClcLen == 0u) {
+        snprintf(dg, sizeof(dg), "unavailable:no-clc-fw(encap=%u)",
+                 (unsigned)enc);
+        hwProp("MtkMt7925Pwr", dg);
+        return 0;
+    }
+    for (uint8_t idx = 0; idx < 2; idx++) {
+        const uint8_t *tbl = NULL;
+        uint32_t tblLen = 0;
+        uint8_t rule[8];
+        int32_t rl;
+        if (!mwx7925PwrClcFindTable(fMt7925Clc, fMt7925ClcLen, idx, enc,
+                                    &tbl, &tblLen))
+            continue;
+        clcTried++;
+        if (!mwx7925PwrClcFindRule(tbl, tblLen, ccSel, rule) &&
+            !(ccSel[0] == '0' && ccSel[1] == '0') &&
+            !mwx7925PwrClcFindRule(tbl, tblLen, cc00, rule))
+            continue;
+        rl = mwx7925PwrBuildClcReq(clcreq, sizeof(clcreq), tbl, tblLen,
+                                   rule, (uint8_t)MWX7925_PWR_ENV_INDOOR, idx);
+        if (rl > 0 && mcuPwrSendMt7925(clcreq, (uint32_t)rl) == 0)
+            clcOk++;
+    }
+    for (int b = 0; b < 2; b++) {
+        bool g2 = (b == 0);
+        const uint8_t *list = g2 ? ch2 : ch5;
+        uint32_t n = g2 ? (uint32_t)sizeof(ch2) : (uint32_t)sizeof(ch5);
+        uint8_t band = g2 ? 1u : 2u;
+        for (uint32_t i = 0; i < n; i += MWX7925_PWR_SKU_BATCH_MAX) {
+            int8_t limits[MWX7925_PWR_SKU_BATCH_MAX];
+            uint32_t num = n - i;
+            int32_t bl;
+            if (num > MWX7925_PWR_SKU_BATCH_MAX)
+                num = MWX7925_PWR_SKU_BATCH_MAX;
+            for (uint32_t j = 0; j < num; j++) {
+                uint32_t ch = list[i + j];
+                uint32_t freq = g2 ? (ch == 14u ? 2484u : 2407u + 5u * ch) :
+                                     5000u + 5u * ch;
+                int lim = mwx7925PwrSarFor(sarPwr, freq);
+                if (lim > 40)
+                    lim = 40;       /* 0.5 dBm units: 20 dBm ceiling */
+                if (lim < 0)
+                    lim = 0;
+                limits[j] = (int8_t)(uint8_t)lim;
+            }
+            bl = mwx7925PwrBuildSkuBatch(batch, sizeof(batch), band,
+                                         (i + num) == n, ccSel, list + i,
+                                         limits, num);
+            skuTried++;
+            if (bl > 0 && mcuPwrSendMt7925(batch, (uint32_t)bl) == 0)
+                skuOk++;
+        }
+    }
+    snprintf(dg, sizeof(dg),
+             "encap=%u cc=%s clc=%d/%d sku=%d/%d fw=%u",
+             (unsigned)enc, selcc, clcOk, clcTried, skuOk, skuTried,
+             (unsigned)fMt7925ClcLen);
+    hwProp("MtkMt7925Pwr", dg);
+    XYLog("%s: MT7925 power setup %s\n", __FUNCTION__, dg);
+    return 0;
+}
+
+/*
+ * P10-3a: MT7925 post-firmware pre-init (scan-ready subset), ported from the
+ * macOS-verified WTLWireless hwInit()/macInitBand()/devInfo()/domainStage()
+ * and mt7925-macos itlmt7925_m3.cpp (m3HwPrep/m3RxFilter) plus OpenBSD
+ * mwx_mac_init()/mwx_mac_init_band() MT7925 paths:
+ *   - MDP DCR1 max RX len 1536 (bits 15:3) + DCR0 DAMSDU_EN
+ *   - per-band TMAC/RMAC/MIB/DMA/WTBLOFF register init for band 0/1 using the
+ *     MT7925 band layout (band0 0x820e0000, band1 0x820f0000; TMAC_CTCR0
+ *     +0x40f4 etc. via Mwx7925Reg fixed map)
+ *   - DEV_INFO_ACTIVE (band_idx=0xff auto, omac 0, link 0) + minimal
+ *     BSS_INFO_BASIC station record (bss_idx 0, bmc/sta wcid 19)
+ *   - P10-4m dynamic country channel domain via mwx7925DomainSetup()
+ *   - RTS threshold 0x92b, RX filter fif 0x80000040 (FILTER_ENABLE|OTHER_BSS)
+ *   - radio enable (best-effort).
+ * Every register access uses MT7925 addresses; only called when fHwType is
+ * MWX_HW_MT7925.  P10-4c enables scan/join when this returns 0.
+ */
+int MtkMwx::
+mwx7925PreInit(struct ieee80211com *ic)
+{
+    uint8_t req[16];
+    uint8_t rxreq[MWX7925_CFG_RX_FILTER_REQ_SIZE];
+    uint8_t bss[36];
+    int rvDev = -1, rvBss = -1, rvDom = -1, rvRts = -1, rvFlt = -1, rvRadio = -1;
+    uint8_t dcr0, dcr1;
+    char prop[128];
+
+    if (fHwType != MWX_HW_MT7925 || ic == NULL)
+        return 0;
+    hwProp("MtkMt7925PreInit", "probing");
+
+    /* 1. MDP RX length; keep hardware de-AMSDU OFF so whole A-MSDU MPDUs
+     * reach net80211 (ieee80211_amsdu_decap), same proven policy as the
+     * MT7922 path (hardware split payload_format needs extra pad handling). */
+    regRmw(MWX7925_MDP_DCR1, 1536u << 3, 0xfff8u);
+    regRmw(MWX7925_MDP_DCR0, 0, 1u << 15);
+    dcr0 = 0; dcr1 = 0;
+    snprintf(prop, sizeof(prop), "dcr0=%08x dcr1=%08x",
+             (unsigned)regRead(MWX7925_MDP_DCR0),
+             (unsigned)regRead(MWX7925_MDP_DCR1));
+    hwProp("MtkMt7925Mdp", prop);
+    (void)dcr0; (void)dcr1;
+
+    /* 2. Band MAC register init (MT7925 band0 0x820e0000 / band1 0x820f0000). */
+    for (int b = 0; b < 2; b++) {
+        uint32_t base = b ? 0x820f0000u : 0x820e0000u;
+        /* TMAC_CTCR0: ref time 0x3f, INS_DDLMT_EN | VHT_SMPDU_EN */
+        regRmw(base + 0x40f4u, 0x3fu, 0x3fu);
+        regRmw(base + 0x40f4u, (1u << 18) | (1u << 17),
+               (1u << 18) | (1u << 17));
+        /* RMAC MIB rx time reporting */
+        regRmw(base + 0x53c4u, 1u << 30, 1u << 30);
+        regRmw(base + 0x5380u, 1u << 30, 1u << 30);
+        /* MIB TXDUR/RXDUR */
+        regRmw(base + 0xd004u, (1u << 8) | (1u << 9),
+               (1u << 8) | (1u << 9));
+        /* DMA DCR0 max rx len 1536, disable RXD_G5 */
+        regRmw(base + 0x7000u, 1536u << 3, 0xfff8u);
+        regRmw(base + 0x7000u, 0, 1u << 23);
+        /* WTBLOFF RCPI mode 0 / param 3 */
+        regRmw(base + 0x9008u, (3u << 30) | (3u << 24),
+               (3u << 30) | (3u << 24));
+    }
+    snprintf(prop, sizeof(prop), "b0_tmac=%08x b1_tmac=%08x b0_dma=%08x b1_dma=%08x",
+             (unsigned)regRead(0x820e40f4u), (unsigned)regRead(0x820f40f4u),
+             (unsigned)regRead(0x820e7000u), (unsigned)regRead(0x820f7000u));
+    hwProp("MtkMt7925MacInit", prop);
+
+    /* 2b. WTBL fixed-rate table idx 14..25 (CCK 1/2/5.5/11, OFDM 6..54)
+     * + clear BMC(19)/AP(1) admission counters (WTLWireless hwPrep() /
+     * mt7925-macos m3HwPrep; TXWI basicRatesIdx=18 selects OFDM 6M). */
+    {
+        static const uint16_t rates[12] = {
+            0, 1, 2, 3,
+            (uint16_t)((1u << 6) | 11), (uint16_t)((1u << 6) | 15),
+            (uint16_t)((1u << 6) | 10), (uint16_t)((1u << 6) | 14),
+            (uint16_t)((1u << 6) | 9),  (uint16_t)((1u << 6) | 13),
+            (uint16_t)((1u << 6) | 8),  (uint16_t)((1u << 6) | 12)
+        };
+        for (int i = 0; i < 12; i++) {
+            regWrite(0x820d43b8u, rates[i]);
+            regWrite(0x820d43bcu, 1u << 6);
+            regWrite(0x820d43b0u, (1u << 16) | (1u << 31) | (uint32_t)(14 + i));
+        }
+        for (int w = 0; w < 2; w++) {
+            uint32_t wc = w ? (uint32_t)fTxWcid : (uint32_t)MWX_WTBL_RESERVED;
+            uint32_t u = regRead(0x820d4380u);
+            regWrite(0x820d4380u, (u & ~0xfffu) | wc | (1u << 14));
+            (void)regPoll(0x820d4380u, 1u << 31, 0, 50);
+        }
+        snprintf(prop, sizeof(prop), "itcr=%08x wtbl_upd=%08x",
+                 (unsigned)regRead(0x820d43b0u),
+                 (unsigned)regRead(0x820d4380u));
+        hwProp("MtkMt7925Wtbl", prop);
+    }
+
+    /* 3. DEV_INFO_ACTIVE (omac 0, band auto 0xff, link 0) */
+    {
+        const uint8_t *mac = fHaveMac ? fRealMac : ic->ic_myaddr;
+        if (mwx7925CfgBuildDevInfoActive(req, sizeof(req), 0, 0xff, 0, true, mac))
+            rvDev = mcuSendWait(MWX7925_MCU_UNI_CMD_DEV_INFO_UPDATE, req,
+                                MWX7925_CFG_DEV_INFO_REQ_SIZE, NULL);
+        snprintf(prop, sizeof(prop), rvDev == 0 ? "ok" : "unavailable:%d", rvDev);
+        hwProp("MtkMt7925DevInfo", prop);
+    }
+
+    /* 4. Minimal BSS_INFO_BASIC station record (WTLWireless devInfo layout). */
+    memset(bss, 0, sizeof(bss));
+    bss[0] = 0; /* bss_idx */
+    mwx7925TlvWriteHdr(bss + 4, MWX7925_UNI_BSS_INFO_BASIC,
+                       (uint16_t)MWX7925_BSS_BASIC_TLV_SIZE);
+    bss[8] = 1;                 /* active */
+    bss[11] = 0xff;             /* band_idx auto */
+    mwx7925PutLe32(bss + 12, MWX7925_BSS_CONN_TYPE_STA);
+    bss[16] = 1;                /* conn_state */
+    mwx7925PutLe16(bss + 24, 19); /* bmc_tx_wlan_idx */
+    mwx7925PutLe16(bss + 30, 19); /* sta_idx */
+    rvBss = mcuSendWait(MWX7925_MCU_UNI_CMD_BSS_INFO_UPDATE, bss,
+                        sizeof(bss), NULL);
+    snprintf(prop, sizeof(prop), rvBss == 0 ? "ok" : "unavailable:%d", rvBss);
+    hwProp("MtkMt7925BssInfo", prop);
+
+    /* 5. Channel domain (P10-4m: selected country; US default, FCC keeps
+     * US set, non-FCC adds 12-13 + passive 149-165; DFS passive+radar). */
+    rvDom = mwx7925DomainSetup(NULL);
+
+    /* 6. RTS threshold 0x92b + RX filter enable/other-BSS. */
+    if (mwx7925CfgBuildRtsThresh(req, sizeof(req), 0, 0x92bu))
+        rvRts = mcuSendWait(MWX7925_MCU_UNI_CMD_BAND_CONFIG, req,
+                            MWX7925_CFG_RTS_REQ_SIZE, NULL);
+    snprintf(prop, sizeof(prop), rvRts == 0 ? "ok" : "unavailable:%d", rvRts);
+    hwProp("MtkMt7925Rts", prop);
+
+    if (mwx7925CfgBuildRxFilter(rxreq, sizeof(rxreq), 0, 0x80000040u, 0, 0))
+        rvFlt = mcuSendWait(MWX7925_MCU_UNI_CMD_BAND_CONFIG, rxreq,
+                            sizeof(rxreq), NULL);
+    snprintf(prop, sizeof(prop), rvFlt == 0 ? "ok" : "unavailable:%d", rvFlt);
+    hwProp("MtkMt7925RxFilter", prop);
+
+    /* 7. Radio enable (best effort). */
+    if (mwx7925CfgBuildRadioEn(req, sizeof(req), 0, true))
+        rvRadio = mcuSendWait(MWX7925_MCU_UNI_CMD_BAND_CONFIG, req,
+                              MWX7925_CFG_RADIO_EN_REQ_SIZE, NULL);
+    snprintf(prop, sizeof(prop), rvRadio == 0 ? "ok" : "unavailable:%d", rvRadio);
+    hwProp("MtkMt7925Radio", prop);
+
+    /* 8. Best-effort CLC + SKU TX power tables (P10-4j/4m). */
+    (void)mwx7925PwrSetup();
+    {
+        char ccSel[3];
+        const char *src = "default";
+        mwx7925CountrySelect(ccSel, &src);
+        memcpy(fMt7925Country, ccSel, 3);
+        fMt7925CountryPending = false;
+        snprintf(prop, sizeof(prop), "cc=%s src=%s fcc=%d changes=%u",
+                 ccSel, src,
+                 mwx7925PwrFccCountry((const uint8_t *)ccSel) ? 1 : 0,
+                 (unsigned)fMt7925CountryChanges);
+        hwProp("MtkMt7925Country", prop);
+    }
+
+    {
+        bool coreOk = (rvDev == 0 && rvBss == 0 && rvDom == 0 && rvFlt == 0);
+        hwProp("MtkMt7925PreInit", coreOk ? "ok" : "partial");
+        XYLog("%s: MT7925 preinit dev=%d bss=%d dom=%d rts=%d flt=%d radio=%d\n",
+              __FUNCTION__, rvDev, rvBss, rvDom, rvRts, rvFlt, rvRadio);
+        return coreOk ? 0 : EIO;
+    }
+}
+
+/*
+ * P10-4c: MT7925 BSS_INFO_UPDATE (basic + sec + rate + qbss + mld + ifs +
+ * optional RLM) using Mwx7925Rec.h builders.  Pre-association sends
+ * conn_state=1 without RLM; associated updates send conn_state=0 with the
+ * operating channel/bandwidth (WTLWireless MtkJoin.cpp bssInfo and
+ * mt7925-macos itlmt7925_m3.cpp m3Bss), so firmware knows the peer BSSID,
+ * security mode, phymode and channel context before/after STA_REC.
+ */
+/*
+ * P10-4f: finish a translated A-MSDU burst (HDR_TRANS + payloadFormat
+ * 3/2/1): the 802.3 subframes were accumulated into a synthetic QoS A-MSDU
+ * (26-byte FromDS QoS header + A-MSDU subframes with LLC/SNAP) and are now
+ * injected once so net80211's ieee80211_amsdu_decap delivers each MSDU.
+ */
+void MtkMwx::
+mwx7925FlushTransAmsdu()
+{
+    uint32_t inj0;
+    uint16_t qc;
+
+    if (!fMt7925AmsduActive)
+        return;
+    fMt7925AmsduActive = false;
+    if (fMt7925AmsduLen < 26u + 22u || fIc == NULL ||
+        fIc->ic_bss == NULL || !fInjectRx ||
+        fIc->ic_state != IEEE80211_S_RUN ||
+        fMt7925AmsduLen > sizeof(fMt7925AmsduBuf)) {
+        fRxHdrTransDrop++;
+        fMt7925AmsduLen = 0;
+        return;
+    }
+    {
+        uint8_t *t = fMt7925AmsduBuf;
+        memset(t, 0, 26);
+        t[0] = 0x88;            /* QoS Data */
+        t[1] = 0x02;            /* FromDS, unprotected (HW stripped CCMP) */
+        memcpy(t + 4, fIc->ic_myaddr, 6);
+        memcpy(t + 10, fIc->ic_bss->ni_bssid, 6);
+        memcpy(t + 16, fIc->ic_bss->ni_bssid, 6);
+        t[22] = (uint8_t)(fMt7925AmsduSeq & 0xff);
+        t[23] = (uint8_t)(fMt7925AmsduSeq >> 8);
+        qc = (uint16_t)((fMt7925AmsduQos & 0x000fu) |
+                        (fMt7925AmsduQos & 0x0060u) | 0x0080u);
+        t[24] = (uint8_t)(qc & 0xff);
+        t[25] = (uint8_t)(qc >> 8);
+    }
+    fRxAmsdu++;
+    fRxData++;
+    fRxDataRssi = fMt7925AmsduRssi;
+    fRxDataLen = fMt7925AmsduLen;
+    fRxDataFc = 0x0088u | ((uint32_t)0x02u << 8);
+    inj0 = fRxInjected;
+    rxInjectNet80211(fMt7925AmsduBuf, fMt7925AmsduLen, fMt7925AmsduChan,
+                     (int)fMt7925AmsduRssi, fMt7925AmsduHwdec, NULL);
+    if (fRxInjected > inj0)
+        fRxDataInjected++;
+    fMt7925AmsduLen = 0;
+}
+
+int MtkMwx::
+mwx7925BssUpdate(struct ieee80211com *ic, struct ieee80211_node *ni,
+                 bool active, bool associated, const char *tag)
+{
+    uint8_t req[MWX7925_BSS_REQ_BASE_BYTES + MWX7925_BSS_MLD_TLV_SIZE +
+                MWX7925_BSS_RLM_TLV_SIZE];
+    struct Mwx7925BssReqArgs a;
+    struct ieee80211_channel *chan = NULL;
+    uint32_t st = 0;
+    int32_t len;
+    int rv;
+    uint8_t ch = 0, center = 0, bw = MWX7925_BSS_BW_20MHZ;
+    uint8_t band = 2, phymode = 0, nss = 2;
+    bool is2g = false;
+    char dg[160];
+
+    if (fHwType != MWX_HW_MT7925 || ic == NULL || ni == NULL)
+        return EINVAL;
+    memset(&a, 0, sizeof(a));
+    a.bssIdx = 0;
+    a.active = active ? 1 : 0;
+    a.omacIdx = 0;
+    a.bandIdx = 0xff;
+    a.connType = MWX7925_BSS_CONN_TYPE_STA;
+    a.connState = associated ? 0 : 1;
+    a.wmmIdx = 0;
+    if ((ni->ni_bssid[0] | ni->ni_bssid[1] | ni->ni_bssid[2] |
+         ni->ni_bssid[3] | ni->ni_bssid[4] | ni->ni_bssid[5]) != 0)
+        memcpy(a.bssid, ni->ni_bssid, 6);
+    else
+        memcpy(a.bssid, ni->ni_macaddr, 6);
+    a.bmcTxWlanIdx = (uint16_t)MWX_WTBL_RESERVED;
+    a.bcnInterval = ni->ni_intval ? ni->ni_intval : 100;
+    a.dtimPeriod = ni->ni_dtimperiod ? ni->ni_dtimperiod : 1;
+    a.staIdx = (uint16_t)fTxWcid;
+    if (ni->ni_chan != NULL && ni->ni_chan != IEEE80211_CHAN_ANYC &&
+        ni->ni_chan->ic_freq != 0) {
+        chan = ni->ni_chan;
+        ch = (uint8_t)ieee80211_mhz2ieee(chan->ic_freq, chan->ic_flags);
+        center = ch;
+        if (chan->ic_center_freq1 != 0 &&
+            chan->ic_center_freq1 != chan->ic_freq) {
+            if (ni->ni_chw == IEEE80211_CHAN_WIDTH_160) {
+                center = (uint8_t)ieee80211_mhz2ieee(chan->ic_center_freq1,
+                                                     chan->ic_flags);
+                bw = MWX7925_BSS_BW_160MHZ;
+            } else if (ni->ni_chw == IEEE80211_CHAN_WIDTH_80) {
+                center = (uint8_t)ieee80211_mhz2ieee(chan->ic_center_freq1,
+                                                     chan->ic_flags);
+                bw = MWX7925_BSS_BW_80MHZ;
+            } else if (ni->ni_chw == IEEE80211_CHAN_WIDTH_40) {
+                center = (uint8_t)ieee80211_mhz2ieee(chan->ic_center_freq1,
+                                                     chan->ic_flags);
+                bw = MWX7925_BSS_BW_40MHZ;
+            }
+        }
+        is2g = IEEE80211_IS_CHAN_2GHZ(chan);
+        band = is2g ? 1 : 2;
+        if (is2g) {
+            phymode = PHY_MODE_B | PHY_MODE_G;
+            if (ieee80211_node_supports_ht(ni))
+                phymode |= PHY_MODE_GN;
+        } else {
+            phymode = PHY_MODE_A;
+            if (ieee80211_node_supports_ht(ni))
+                phymode |= PHY_MODE_AN;
+            if (ieee80211_node_supports_vht(ni))
+                phymode |= PHY_MODE_AC;
+        }
+    }
+    nss = (fNicNss >= 1 && fNicNss <= 4) ? (uint8_t)fNicNss : 2;
+    a.phymode = phymode;
+    a.phymodeExt = 0;
+    a.linkIdx = 0;
+    a.cipher = (ic->ic_flags & IEEE80211_F_RSNON) ? MWX7925_CIPHER_AES_CCMP :
+                                                    MWX7925_CIPHER_NONE;
+    a.band = band;
+    a.bcFixedRate = 18;
+    a.mcFixedRate = 18;
+    a.qos = (ni->ni_flags & IEEE80211_NODE_QOS) ? 1 : 0;
+    a.slotValid = 1;
+    a.slotTime = 9;
+    a.includeMld = true;
+    a.mldGroupMldId = 0xff;
+    a.mldOwnMldId = 32;
+    memcpy(a.mldMac, ic->ic_myaddr, 6);
+    a.mldRemapIdx = 0xff;
+    a.mldLinkId = 0xff;
+    if (associated && ch != 0) {
+        a.includeRlm = true;
+        a.controlChannel = ch;
+        a.centerChan = center;
+        a.centerChan2 = 0;
+        a.bw = bw;
+        a.txStreams = nss;
+        a.rxStreams = nss;
+        a.htOpInfo = (bw != MWX7925_BSS_BW_20MHZ) ? 4 : 0;
+    }
+    len = mwx7925BssBuildReq(req, sizeof(req), &a);
+    if (len < 0)
+        return EINVAL;
+    rv = mcuSendWaitStatus(MWX7925_MCU_UNI_CMD_BSS_INFO_UPDATE, req,
+                           (size_t)len, &st);
+    snprintf(dg, sizeof(dg),
+             "%s bss=%02x%02x%02x ch=%u c=%u bw=%u st=0x%x rv=%d",
+             tag ? tag : "?", a.bssid[0], a.bssid[1], a.bssid[2],
+             (unsigned)ch, (unsigned)center, (unsigned)bw,
+             (unsigned)st, rv);
+    hwProp("MtkBss7925", dg);
+    XYLog("%s: MT7925 BSS %s\n", __FUNCTION__, dg);
+    return rv != 0 ? rv : (st != 0 ? EIO : 0);
+}
+
+/* P10-3b: validate an MT7925 beacon/probe-response at offset o (WTLWireless
+ * isBeaconAt): FC 0x80/0x50, non-protected, TA==BSSID unicast, broadcast DA
+ * for beacons. */
+static bool
+mtk7925ScanFrameAt(const uint8_t *p, uint32_t len, uint32_t o)
+{
+    uint8_t fc;
+    if (p == NULL || o + 38u > len)
+        return false;
+    fc = p[o];
+    if ((fc != 0x80u && fc != 0x50u) || p[o + 1] != 0)
+        return false;
+    if (memcmp(p + o + 10, p + o + 16, 6) != 0 || (p[o + 10] & 1))
+        return false;
+    if (fc == 0x80u &&
+        (p[o + 4] & p[o + 5] & p[o + 6] & p[o + 7] & p[o + 8] & p[o + 9]) != 0xff)
+        return false;
+    return true;
+}
+
+/*
+ * P10-3b: MT7925 hw scan request (WTLWireless MtkScan.cpp scanStart():
+ * UNI_SCAN_REQ active probe_x2 split-scan dwell 60/120 over US domain
+ * channels 1-11 + 36-165; wildcard SSID; broadcast BSSID; specified
+ * channels TLV; zero MISC).  Wait for the matching MCU response.
+ */
+#ifdef AIRPORT_WCL
+static bool mtk_wcl_channel_selected(struct ieee80211com *ic, unsigned ch);
+#endif
+
+/*
+ * P10-4c: generalized MT7925 scan start used by the WCL scan/join path
+ * (mcuHwScanChans): honours requested channel lists / fast-scan, the WCL
+ * channel bitmap in AIRPORT_WCL builds and per-channel dwell, then falls
+ * back to the country domain channel set (P10-4o: FCC 1-11 + 36-165,
+ * non-FCC adds 12-13; 5 GHz DFS passive flags are firmware-side).  Mirrors
+ * WTLWireless MtkScan.cpp scanStart() UNI_SCAN_REQ layout.
+ */
+int MtkMwx::
+mwx7925ScanStartEx(struct ieee80211com *ic, const uint8_t *chans,
+                   const uint8_t *bands, int n, uint16_t dwell)
+{
+    uint8_t payload[MWX7925_SCAN_BASE_PAYLOAD_BYTES];
+    struct Mwx7925ScanReqArgs a;
+    struct ieee80211_channel *c;
+    uint8_t c2[13], f2[13], c5[25], f5[25], n2 = 0, n5 = 0;
+    uint8_t ccSel[2];
+    char ccStr[3];
+    const char *ccSrc = "default";
+    int32_t plen;
+    int rv, i;
+
+    if (fHwType != MWX_HW_MT7925 || ic == NULL)
+        return EINVAL;
+    mwx7925CountrySelect(ccStr, &ccSrc);
+    ccSel[0] = (uint8_t)ccStr[0];
+    ccSel[1] = (uint8_t)ccStr[1];
+    (void)mwx7925PwrDomainChannels(ccSel, c2, f2, c5, f5, &n2, &n5);
+    memset(&a, 0, sizeof(a));
+    fMt7925ScanSeq = (uint8_t)(((fMt7925ScanSeq) % 0x7f) + 1);
+    a.seqNum = (uint8_t)(0x80u | (fMt7925ScanSeq & 0x7fu));
+    a.bssIdx = 0;
+    a.scanType = 1;              /* active */
+    a.probeReqNum = 2;
+    a.scanFunc = (uint8_t)MWX7925_SCAN_FUNC_SPLIT_SCAN;
+    a.channelMinDwellTime = dwell ? dwell : 60;
+    a.channelDwellTime = (a.channelMinDwellTime < 120) ? 120 :
+                         a.channelMinDwellTime;
+    a.ssidType = 1;              /* wildcard */
+    a.ssidsNum = 0;
+#ifdef AIRPORT_WCL
+    /* P10-4q: mirror Connac2 mcuHwScanChans / itlmt7925 m2Scan: honour
+     * WCL active/passive and directed-SSID requests (ssid_type=4,
+     * ssids_num=1, len<=32). */
+    {
+        bool wcl_scan = ic->ic_wcl_scan_requested;
+        bool active = !wcl_scan || ic->ic_wcl_scan_active;
+        a.scanType = active ? 1 : 0;
+        a.probeReqNum = active ? 2 : 0;
+        if (wcl_scan && active && ic->ic_wcl_scan_ssid_length > 0 &&
+            ic->ic_wcl_scan_ssid_length <= 32) {
+            a.ssidType = 0x4;    /* specified SSID (directed probe) */
+            a.ssidsNum = 1;
+            a.ssids[0].len = (uint8_t)ic->ic_wcl_scan_ssid_length;
+            memcpy(a.ssids[0].ssid, ic->ic_wcl_scan_ssid,
+                   ic->ic_wcl_scan_ssid_length);
+        }
+    }
+#endif
+    memset(a.bssid, 0xff, 6);
+    a.channelType = 4;           /* specified channels */
+
+    if (chans != NULL && bands != NULL && n > 0) {
+        for (i = 0; i < n && a.channelsNum < MWX7925_SCAN_MAX_CHANNELS; i++) {
+            uint8_t ch = chans[i];
+            if (ch == 0 || ch > 196)
+                continue;
+#ifdef AIRPORT_WCL
+            if (!mtk_wcl_channel_selected(ic, ch))
+                continue;
+#endif
+            a.channels[a.channelsNum].band = bands[i] ? bands[i] : 2;
+            a.channels[a.channelsNum].channelNum = ch;
+            a.channelsNum++;
+        }
+    } else {
+        for (c = &ic->ic_channels[1];
+             c <= &ic->ic_channels[IEEE80211_CHAN_MAX] &&
+             a.channelsNum < MWX7925_SCAN_MAX_CHANNELS; c++) {
+            uint8_t ch, band = 0;
+            if (c->ic_flags == 0)
+                continue;
+            ch = (uint8_t)ieee80211_mhz2ieee(c->ic_freq, 0);
+            if (ch == 0 || ch > 196)
+                continue;
+#ifdef AIRPORT_WCL
+            if (!mtk_wcl_channel_selected(ic, ch))
+                continue;
+#endif
+            if (!mwx7925PwrChannelAllowed(ccSel, ch, &band))
+                continue;
+            a.channels[a.channelsNum].band = band;
+            a.channels[a.channelsNum].channelNum = ch;
+            a.channelsNum++;
+        }
+        if (a.channelsNum == 0) {
+            for (i = 0; i < (int)n2 &&
+                        a.channelsNum < MWX7925_SCAN_MAX_CHANNELS; i++) {
+                a.channels[a.channelsNum].band = 1;
+                a.channels[a.channelsNum].channelNum = c2[i];
+                a.channelsNum++;
+            }
+            for (i = 0; i < (int)n5 &&
+                        a.channelsNum < MWX7925_SCAN_MAX_CHANNELS; i++) {
+                a.channels[a.channelsNum].band = 2;
+                a.channels[a.channelsNum].channelNum = c5[i];
+                a.channelsNum++;
+            }
+        }
+    }
+    if (a.channelsNum == 0) {
+        hwProp("MtkMt7925ScanReq", "unavailable:no-channels");
+        return EINVAL;
+    }
+    plen = mwx7925McuBuildScanReq(payload, sizeof(payload), &a);
+    if (plen < 0) {
+        hwProp("MtkMt7925ScanReq", "unavailable:build");
+        return EINVAL;
+    }
+    fCurChanValid = false;
+    fMt7925ScanDone = false;
+    fMt7925ScanActive = true;
+    fMt7925ScanRuns++;
+    fMt7925ScanStartNs = (uint32_t)mach_absolute_time();
+    rv = mcuSendWait(MWX7925_MCU_UNI_CMD_SCAN_REQ, payload, (size_t)plen, NULL);
+    if (rv != 0) {
+        fMt7925ScanActive = false;
+        hwProp("MtkMt7925ScanReq", "unavailable:send");
+        return EIO;
+    }
+    {
+        char sg[96];
+        snprintf(sg, sizeof(sg),
+                 "ok cc=%s src=%s n=%u explicit=%d act=%u ssid=%u",
+                 ccStr, ccSrc, (unsigned)a.channelsNum,
+                 (chans != NULL && bands != NULL && n > 0) ? 1 : 0,
+                 (unsigned)a.scanType, (unsigned)a.ssidsNum);
+        hwProp("MtkMt7925ScanReq", sg);
+    }
+    return 0;
+}
+
+int MtkMwx::
+mwx7925ScanStart(struct ieee80211com *ic)
+{
+    uint8_t payload[MWX7925_SCAN_BASE_PAYLOAD_BYTES];
+    struct Mwx7925ScanReqArgs a;
+    uint8_t c2[13], f2[13], c5[25], f5[25], n2 = 0, n5 = 0;
+    uint8_t ccSel[2];
+    char ccStr[3];
+    const char *ccSrc = "default";
+    int32_t plen;
+    int rv, i;
+
+    if (fHwType != MWX_HW_MT7925)
+        return EINVAL;
+    mwx7925CountrySelect(ccStr, &ccSrc);
+    ccSel[0] = (uint8_t)ccStr[0];
+    ccSel[1] = (uint8_t)ccStr[1];
+    (void)mwx7925PwrDomainChannels(ccSel, c2, f2, c5, f5, &n2, &n5);
+    memset(&a, 0, sizeof(a));
+    fMt7925ScanSeq = (uint8_t)(((fMt7925ScanSeq) % 0x7f) + 1);
+    a.seqNum = (uint8_t)(0x80u | (fMt7925ScanSeq & 0x7fu));
+    a.bssIdx = 0;
+    a.scanType = 1;              /* active */
+    a.probeReqNum = 2;
+    a.scanFunc = (uint8_t)MWX7925_SCAN_FUNC_SPLIT_SCAN;
+    a.channelMinDwellTime = 60;
+    a.channelDwellTime = 120;
+    a.ssidType = 1;              /* wildcard */
+    a.ssidsNum = 0;
+    memset(a.bssid, 0xff, 6);
+    a.channelType = 4;           /* specified channels */
+    for (i = 0; i < (int)n2 && a.channelsNum < MWX7925_SCAN_MAX_CHANNELS; i++) {
+        a.channels[a.channelsNum].band = 1;
+        a.channels[a.channelsNum].channelNum = c2[i];
+        a.channelsNum++;
+    }
+    for (i = 0; i < (int)n5 && a.channelsNum < MWX7925_SCAN_MAX_CHANNELS; i++) {
+        a.channels[a.channelsNum].band = 2;
+        a.channels[a.channelsNum].channelNum = c5[i];
+        a.channelsNum++;
+    }
+    plen = mwx7925McuBuildScanReq(payload, sizeof(payload), &a);
+    if (plen < 0) {
+        hwProp("MtkMt7925ScanReq", "unavailable:build");
+        return EINVAL;
+    }
+    fMt7925ScanDone = false;
+    fMt7925ScanActive = true;
+    fMt7925ScanRuns++;
+    fMt7925ScanStartNs = (uint32_t)mach_absolute_time();
+    rv = mcuSendWait(MWX7925_MCU_UNI_CMD_SCAN_REQ, payload, (size_t)plen, NULL);
+    if (rv != 0) {
+        fMt7925ScanActive = false;
+        hwProp("MtkMt7925ScanReq", "unavailable:send");
+    } else {
+        char sg[80];
+        snprintf(sg, sizeof(sg), "ok cc=%s src=%s n=%u (sync)",
+                 ccStr, ccSrc, (unsigned)a.channelsNum);
+        hwProp("MtkMt7925ScanReq", sg);
+    }
+    (void)ic;
+    return rv;
+}
+
+int MtkMwx::
+mwx7925ScanCancel()
+{
+    uint8_t req[12];
+    int seq;
+
+    if (fHwType != MWX_HW_MT7925)
+        return EINVAL;
+    memset(req, 0, sizeof(req));
+    req[0] = fMt7925ScanSeq;
+    req[1] = 0;                  /* bss_idx */
+    mwx7925PutLe16(req + 4, MWX7925_MCU_UNI_SCAN_CANCEL);
+    mwx7925PutLe16(req + 6, 8u);
+    seq = mcuSendCmdNoWait(MWX7925_MCU_UNI_CMD_SCAN_REQ, req, sizeof(req));
+    fMt7925ScanActive = false;
+    return seq < 0 ? EIO : 0;
+}
+
+/*
+ * P10-4b: MT7925 TXS (ptype 0) and TXFREE/TXRX_NOTIFY (ptype 6) parsers.
+ * TXS: Linux mt7925_rx_check skips 4 DW header then iterates 12-DW (48B)
+ * records; only format <= 1 is accepted for non-MT7928 (Mwx7925Txs.h).
+ * TXFREE: Linux mt7925_mac_tx_free / WTLWireless txFree: word0 bits
+ * 16..25 = total msdu count, word1 bits 16..19 = version (>=4), data
+ * words from offset 8 via Mwx7925TxFree.h.
+ */
+int MtkMwx::
+mwx7925HandleTxs(const uint8_t *buf, uint32_t plen, bool mcuPath)
+{
+    /* P10-4g: Linux mt7925_rx_check (data/PCIe ring) uses a 4-DW header and
+     * 12-DW (48B) records, while mt7925_queue_rx_skb (MCU/skb path) uses a
+     * 2-DW header and 8-DW (32B) records; both decode TXS0..7 (32B). */
+    uint32_t off = (mcuPath ? MWX7925_TXS_MCU_HDR_DWORDS :
+                              MWX7925_TXS_HDR_DWORDS) * 4u;
+    uint32_t stride = mcuPath ? MWX7925_TXS_MCU_RECORD_BYTES :
+                                MWX7925_TXS_RECORD_BYTES;
+    int n = 0;
+
+    if (fHwType != MWX_HW_MT7925 || buf == NULL)
+        return 0;
+    while (off + stride <= plen) {
+        struct Mwx7925TxsInfo ti;
+        if (!mwx7925ParseTxs(buf + off, stride, &ti))
+            break;
+        if (!mwx7925TxsFormatIsPpdu(ti.format) &&
+            ti.pid >= MWX7925_TXWI_PKTID_FIRST) {
+            fTxsCount++;
+            fTxsFixed = ti.fixedRate ? 1u : 0u;
+            fTxsBw = ti.bw > 3u ? 3u : ti.bw;
+            fTxsRate = ti.txRate;
+            fTxsPwr = (uint32_t)(int32_t)(int8_t)ti.txPowerDbm;
+            fTxsPid = ti.pid;
+            fTxsWcid = ti.wcid;
+            if (ti.ackTimeout)
+                fTxsAckTo++;
+            if (ti.rtsTimeout)
+                fTxsRtsTo++;
+            if (ti.queueTimeout)
+                fTxsQTo++;
+            if (ti.baError)
+                fTxsBaErr++;
+            if (mwx7925TxsHasAckError(ti.raw[0]) || ti.baError)
+                fTxsErr++;
+            n++;
+        }
+        off += stride;
+    }
+    return n;
+}
+
+int MtkMwx::
+mwx7925HandleTxFree(const uint8_t *buf, uint32_t plen)
+{
+    uint32_t w0, w1, total, count = 0;
+    int freed = 0;
+
+    if (fHwType != MWX_HW_MT7925 || buf == NULL || plen < 8)
+        return 0;
+    w0 = mwx7925GetLe32(buf);
+    w1 = mwx7925GetLe32(buf + 4);
+    if (((w1 >> 16) & 0xfu) < 4u) {
+        fTxFreeDrop++;
+        return 0;
+    }
+    total = (w0 >> 16) & 0x3ffu;
+    fTxFreePkts++;
+    if (fTxFreeRawLen == 0) {
+        uint32_t rn = plen < sizeof(fTxFreeRaw) ?
+                      plen : (uint32_t)sizeof(fTxFreeRaw);
+        memcpy(fTxFreeRaw, buf, rn);
+        fTxFreeRawLen = plen;
+    }
+    for (uint32_t o = 8; o + 4 <= plen && count < total; o += 4) {
+        struct Mwx7925TxFreeInfo fi;
+        uint32_t info = mwx7925GetLe32(buf + o);
+        mwx7925ParseTxFree(info, &fi);
+        if (fi.pair)
+            continue;
+        if (fi.header) {
+            if (fi.count > 0)
+                fTxFreeRetry += (uint32_t)(fi.count - 1u);
+            if (fi.stat)
+                fTxFreeDrop++;
+            continue;
+        }
+        if (fi.msduId0 != MWX7925_TXF_MSDU_ID_INVALID) {
+            count++;
+            fTxFreeMsdu++;
+            freed++;
+        }
+        if (fi.msduId1 != MWX7925_TXF_MSDU_ID_INVALID) {
+            count++;
+            fTxFreeMsdu++;
+            freed++;
+        }
+    }
+    return freed;
+}
+
+/*
+ * P10-4b: common MT7925 RX packet handler (data or MCU ring):
+ *   ptype 0 -> TXS, ptype 6 -> TXFREE; frame packets (2/8/7&flag1/sw 0x3801)
+ *   parsed via Mwx7925Rxd.h groups and injected into net80211:
+ *   beacons/probe responses (BSS scan), other management (AUTH/ASSOC_RESP/
+ *   DEAUTH/ACTION), and From-DS DATA (EAPOL counters + data injection).
+ * Mirrors WTLWireless MtkNet.cpp rxFrame()/MtkScan.cpp mtkParseFrame() and
+ * mt7925-macos m3RxData/m3RxMgmt decision points.
+ */
+int MtkMwx::
+mwx7925HandleRxPacket(const uint8_t *buf, uint32_t plen)
+{
+    struct Mwx7925RxdGroupInfo gi;
+    uint32_t rxd0w, off, flen;
+    const uint8_t *fr;
+    int rssi_dbm = -60;
+    uint8_t chan, ptype, fc0, fc1, ftype, fsub;
+    bool isFrame, frameOk;
+    const uint8_t *my;
+
+    if (buf == NULL || plen < MWX7925_RXD_BASE_BYTES ||
+        plen > MT_RX_DATA_BUF_SIZE)
+        return 0;
+    rxd0w = mwx7925GetLe32(buf);
+    ptype = (uint8_t)((rxd0w >> 27) & 0x1fu);
+    if (ptype == 0)
+        return mwx7925HandleTxs(buf, plen, false);
+    if (ptype == 6)
+        return mwx7925HandleTxFree(buf, plen);
+    if (!mwx7925ParseRxdGroups(buf, plen, &gi))
+        return 0;
+    isFrame = (gi.pktType == 2 || gi.pktType == 8 ||
+               (gi.pktType == 7 && gi.pktFlag == 1) ||
+               ((gi.swPktType & 0x380f) == 0x3801));
+    if (!isFrame || gi.fcsErr || gi.icvErr || gi.tkipMicErr ||
+        gi.amsduErr || gi.maxLenError ||
+        (gi.hdrTrans && gi.cm) ||
+        (gi.hdrTransError && !gi.hdrTrans))
+        return 0;
+    off = gi.headerGap;
+    if (off > plen)
+        return 0;
+    if (gi.hdrTrans) {
+        /* P10-4d/4f: firmware/environment translated the frame to 802.3
+         * (HDR_TRANS).  payloadFormat==0 is a plain Ethernet MSDU: wrap it
+         * in a FromDS 802.11 header with LLC/SNAP.  payloadFormat 3/2/1 are
+         * split A-MSDU subframes (first/middle/last): accumulate them into a
+         * synthetic QoS A-MSDU frame and inject on the last subframe (or on
+         * seq/TID change / 10 ms timeout) for net80211 amsdu_decap. */
+        const uint8_t *tf = buf + off;
+        uint32_t tflen = plen - off;
+        int trssi = -60;
+        uint8_t tchan, pfmt;
+        uint16_t seqc = 0, qosc = 0;
+        uint8_t tid;
+        bool qos, tdec;
+        const uint8_t *my2;
+
+        fRxHdrTrans++;
+        if (tflen < 14u) {
+            fRxHdrTransDrop++;
+            return 0;
+        }
+        pfmt = gi.payloadFormat;
+        /* P10-4h: HDR_TRANS_ERROR with 802.1Q: Linux mt7925_mac_fill_rx
+         * removes the 2-byte length field inserted after the 16-byte VLAN
+         * header (pad_start=16; non-VLAN pad_start=0 leaves it untouched).
+         * Normalize into fMt7925RxTmp (pfmt!=0 writes AmsduBuf, pfmt==0
+         * output was moved to AmsduBuf below, so the input is safe). */
+        if (gi.hdrTransError && tflen >= 16u &&
+            tf[12] == 0x81u && tf[13] == 0x00u) {
+            if (tflen <= 18u || tflen - 2u > sizeof(fMt7925RxTmp)) {
+                fRxHdrTransDrop++;
+                return 1;
+            }
+            memcpy(fMt7925RxTmp, tf, 16u);
+            memcpy(fMt7925RxTmp + 16u, tf + 18u, tflen - 18u);
+            tf = fMt7925RxTmp;
+            tflen -= 2u;
+        }
+        if (gi.hasGroup3) {
+            int best = -128;
+            int nss = (fNicNss >= 1 && fNicNss <= 4) ? fNicNss : 1;
+            for (int ci = 0; ci < nss; ci++) {
+                if (gi.rcpi[ci] == 0 || gi.rcpi[ci] == 0xff)
+                    continue;
+                if (gi.rssi[ci] < 0 && gi.rssi[ci] > best)
+                    best = gi.rssi[ci];
+            }
+            if (best > -128 && best <= 0)
+                trssi = best;
+        }
+        tchan = gi.chFreq;
+        if (tchan == 0)
+            tchan = (fCurChan > 0 && fCurChan <= IEEE80211_CHAN_MAX) ?
+                (uint8_t)fCurChan : 1;
+        if (fIc == NULL || fIc->ic_bss == NULL || !fInjectRx ||
+            fIc->ic_state != IEEE80211_S_RUN) {
+            fRxHdrTransDrop++;
+            return 1;
+        }
+        my2 = fIc->ic_myaddr;
+        if (IEEE80211_ADDR_EQ(tf + 6, my2) ||
+            (!IEEE80211_IS_MULTICAST(tf) && !IEEE80211_ADDR_EQ(tf, my2))) {
+            fRxHdrTransDrop++;
+            return 1;
+        }
+        qos = (gi.hasGroup4 && (gi.frameControl & 0x0080u) != 0);
+        if (gi.hasGroup4) {
+            seqc = gi.seqCtrl;
+            qosc = gi.qosCtrl;
+        }
+        tid = (uint8_t)(qosc & 0x000fu);
+        tdec = mwx7925RxdDecrypted(&gi);
+        /* P10-4w: on an RSN link only hardware-decrypted CCMP translated
+         * frames are taken (Linux/WTL rxTranslated policy). */
+        if (!mwx7925RxdHdrTransSecOk(&gi,
+                (fIc->ic_flags & IEEE80211_F_RSNON) != 0)) {
+            fRxHdrTransDrop++;
+            return 1;
+        }
+        if (pfmt != 0) {
+            uint32_t payloadLen = tflen - 14u;
+            uint32_t subLen = 14u + 8u + payloadLen;
+            uint32_t padded = (subLen + 3u) & ~3u;
+            uint8_t *p;
+            if (!qos || !gi.hasGroup4 || payloadLen > 2304u) {
+                fRxHdrTransDrop++;
+                return 1;
+            }
+            if (fMt7925AmsduActive &&
+                (pfmt == 3u || fMt7925AmsduSeq != seqc ||
+                 (fMt7925AmsduQos & 0x000fu) != tid ||
+                 fMt7925AmsduHwdec != tdec))
+                mwx7925FlushTransAmsdu();
+            if (!fMt7925AmsduActive) {
+                fMt7925AmsduActive = true;
+                fMt7925AmsduLen = 26u;
+                fMt7925AmsduSeq = seqc;
+                fMt7925AmsduQos = qosc;
+                fMt7925AmsduChan = tchan;
+                fMt7925AmsduRssi = (int8_t)trssi;
+                fMt7925AmsduHwdec = tdec;
+                fMt7925AmsduTick = mach_absolute_time();
+            }
+            if (fMt7925AmsduLen + padded > sizeof(fMt7925AmsduBuf)) {
+                mwx7925FlushTransAmsdu();
+                fRxHdrTransDrop++;
+                return 1;
+            }
+            p = fMt7925AmsduBuf + fMt7925AmsduLen;
+            memcpy(p, tf, 12);      /* DA + SA */
+            p[12] = (uint8_t)((8u + payloadLen) >> 8);
+            p[13] = (uint8_t)((8u + payloadLen) & 0xff);
+            p[14] = 0xaa; p[15] = 0xaa; p[16] = 0x03;
+            p[17] = 0; p[18] = 0; p[19] = 0;
+            p[20] = tf[12]; p[21] = tf[13];
+            memcpy(p + 22, tf + 14, payloadLen);
+            memset(p + subLen, 0, padded - subLen);
+            fMt7925AmsduLen += (pfmt == 1u) ? subLen : padded;
+            if (pfmt == 1u)
+                mwx7925FlushTransAmsdu();
+            return 1;
+        }
+        if (fMt7925AmsduActive)
+            mwx7925FlushTransAmsdu();
+        {
+            uint8_t *t;
+            uint32_t hl, total;
+            hl = qos ? 26u : 24u;
+            total = hl + 8u + (tflen - 14u);
+            if (total > sizeof(fMt7925AmsduBuf)) {
+                fRxHdrTransDrop++;
+                return 1;
+            }
+            t = fMt7925AmsduBuf;
+            memset(t, 0, hl);
+            t[0] = qos ? 0x88 : 0x08;
+            t[1] = 0x02;        /* From DS; HW stripped CCMP */
+            memcpy(t + 4, tf, 6);
+            memcpy(t + 10, fIc->ic_bss->ni_bssid, 6);
+            memcpy(t + 16, tf + 6, 6);
+            t[22] = (uint8_t)(seqc & 0xff);
+            t[23] = (uint8_t)(seqc >> 8);
+            if (qos) {
+                uint16_t qc = (uint16_t)((qosc & 0x000fu) |
+                                         (qosc & 0x0060u));
+                t[24] = (uint8_t)(qc & 0xff);
+                t[25] = (uint8_t)(qc >> 8);
+            }
+            t[hl + 0] = 0xaa; t[hl + 1] = 0xaa; t[hl + 2] = 0x03;
+            t[hl + 3] = 0; t[hl + 4] = 0; t[hl + 5] = 0;
+            t[hl + 6] = tf[12]; t[hl + 7] = tf[13];
+            memcpy(t + hl + 8, tf + 14, tflen - 14);
+            {
+                uint32_t inj0 = fRxInjected;
+                fRxData++;
+                fRxDataRssi = trssi;
+                fRxDataLen = total;
+                fRxDataFc = (uint32_t)t[0] | ((uint32_t)t[1] << 8);
+                rxInjectNet80211(t, total, tchan, trssi, tdec, NULL);
+                if (fRxInjected > inj0)
+                    fRxDataInjected++;
+            }
+        }
+        return 1;
+    }
+    if (off + 16u > plen)
+        return 0;
+    fr = buf + off;
+    flen = plen - off;
+    fc0 = fr[0];
+    fc1 = fr[1];
+    ftype = fc0 & 0x0cu;
+    fsub = fc0 & 0xf0u;
+    if (ftype == 0x04) {
+        /* P10-4h: control frames -> net80211 ieee80211_recv_bar() for RX
+         * BlockAck window sliding.  BAR is 20 bytes (addr1=RA, addr2=TA);
+         * rxInjectNet80211 requires >= sizeof(ieee80211_frame)=24, so pad a
+         * copy in scratch to 24 after validating RA == our MAC. */
+        int crssi = -60;
+        uint8_t cchan;
+        uint32_t blen;
+        if (fsub != IEEE80211_FC0_SUBTYPE_BAR || flen < 20u ||
+            flen > sizeof(fMt7925RxTmp))
+            return 0;
+        if (fIc == NULL || !fInjectRx ||
+            fIc->ic_state != IEEE80211_S_RUN ||
+            !IEEE80211_ADDR_EQ(fr + 4, fIc->ic_myaddr))
+            return 0;
+        if (gi.hasGroup3) {
+            int best = -128;
+            int nss = (fNicNss >= 1 && fNicNss <= 4) ? fNicNss : 1;
+            for (int ci = 0; ci < nss; ci++) {
+                if (gi.rcpi[ci] == 0 || gi.rcpi[ci] == 0xff)
+                    continue;
+                if (gi.rssi[ci] < 0 && gi.rssi[ci] > best)
+                    best = gi.rssi[ci];
+            }
+            if (best > -128 && best <= 0)
+                crssi = best;
+        }
+        cchan = gi.chFreq;
+        if (cchan == 0)
+            cchan = (fCurChan > 0 && fCurChan <= IEEE80211_CHAN_MAX) ?
+                (uint8_t)fCurChan : 1;
+        memcpy(fMt7925RxTmp, fr, flen);
+        blen = flen;
+        if (blen < sizeof(struct ieee80211_frame)) {
+            memset(fMt7925RxTmp + blen, 0,
+                   sizeof(struct ieee80211_frame) - blen);
+            blen = (uint32_t)sizeof(struct ieee80211_frame);
+        }
+        fRxCtlBar++;
+        rxInjectNet80211(fMt7925RxTmp, blen, cchan, crssi, false, NULL);
+        return 1;
+    }
+    if (flen < 24u)
+        return 0;
+    my = fIc != NULL ? fIc->ic_myaddr : NULL;
+    frameOk = ((fc0 & 3u) == 0);
+    if (frameOk) {
+        if (ftype == 0) {
+            if (fsub == 0x80 || fsub == 0x50)
+                frameOk = mtk7925ScanFrameAt(buf, plen, off);
+            else
+                frameOk = (my != NULL &&
+                           (IEEE80211_ADDR_EQ(fr + 4, my) ||
+                            IEEE80211_IS_MULTICAST(fr + 4)));
+        } else if (ftype == 0x08) {
+            frameOk = ((fc1 & 3u) == 2);    /* From DS */
+            if (frameOk && my != NULL)
+                frameOk = (IEEE80211_IS_MULTICAST(fr + 4) ||
+                           IEEE80211_ADDR_EQ(fr + 4, my));
+        } else {
+            frameOk = false;
+        }
+    }
+    if (!frameOk) {
+        bool found = false;
+        for (uint32_t o = 32; o + 24u <= plen && o < 240u; o++) {
+            uint8_t f0 = buf[o], f1 = buf[o + 1];
+            if ((f0 & 3u) != 0)
+                continue;
+            uint8_t t = f0 & 0x0cu, st = f0 & 0xf0u;
+            if (t == 0 && (st == 0x80 || st == 0x50) &&
+                mtk7925ScanFrameAt(buf, plen, o)) {
+                off = o;
+                found = true;
+                break;
+            }
+            if (t == 0 && my != NULL &&
+                (IEEE80211_ADDR_EQ(buf + o + 4, my) ||
+                 IEEE80211_IS_MULTICAST(buf + o + 4)) &&
+                (st == 0xb0 || st == 0x10 || st == 0xc0 ||
+                 st == 0xa0 || st == 0xd0)) {
+                off = o;
+                found = true;
+                break;
+            }
+            if (t == 0x08 && (f1 & 3u) == 2 && my != NULL &&
+                (IEEE80211_IS_MULTICAST(buf + o + 4) ||
+                 IEEE80211_ADDR_EQ(buf + o + 4, my))) {
+                off = o;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            fRxOtherKinds++;
+            return 0;
+        }
+        fr = buf + off;
+        flen = plen - off;
+        fc0 = fr[0];
+        fc1 = fr[1];
+        ftype = fc0 & 0x0cu;
+        fsub = fc0 & 0xf0u;
+    }
+    if (gi.hasGroup3) {
+        int best = -128;
+        int nss = (fNicNss >= 1 && fNicNss <= 4) ? fNicNss : 1;
+        for (int ci = 0; ci < nss; ci++) {
+            if (gi.rcpi[ci] == 0 || gi.rcpi[ci] == 0xff)
+                continue;
+            if (gi.rssi[ci] < 0 && gi.rssi[ci] > best)
+                best = gi.rssi[ci];
+        }
+        if (best > -128 && best <= 0)
+            rssi_dbm = best;
+    }
+    chan = gi.chFreq;
+    if (chan == 0 && ftype == 0 && (fsub == 0x80 || fsub == 0x50) && flen >= 36) {
+        uint32_t p = 36;
+        while (p + 2 <= flen && p + 2 + fr[p + 1] <= flen) {
+            uint8_t tag = fr[p], tlen = fr[p + 1];
+            if ((tag == 3 || tag == 61) && tlen >= 1) {
+                chan = fr[p + 2];
+                break;
+            }
+            p += 2 + tlen;
+        }
+    }
+    if (chan == 0)
+        chan = (fCurChan > 0 && fCurChan <= IEEE80211_CHAN_MAX) ?
+               (uint8_t)fCurChan : 1;
+    fRxFrameOff = off;
+    fRxFrameLen = flen;
+    fRxFrameRssi = rssi_dbm;
+    fRxFrameChfreq = chan;
+
+    if (ftype == 0 && (fsub == 0x80 || fsub == 0x50)) {
+        fRxFrames++;
+        fMt7925ScanRxFrames++;
+        if (fsub == 0x80) {
+            fRxBeacons++;
+            fMt7925ScanBcn++;
+        } else {
+            fRxProbeResp++;
+            fMt7925ScanProbe++;
+        }
+        if (fIc != NULL) {
+            uint32_t inj0 = fRxInjected, fail0 = fRxInjectFail;
+            rememberBssChan(fr + 10, chan);
+            if (fInjectRx)
+                rxInjectNet80211(fr, flen, chan, rssi_dbm, false, NULL);
+            if (fRxInjected > inj0)
+                fMt7925ScanInjected++;
+            if (fRxInjectFail > fail0)
+                fMt7925ScanInjectFail++;
+        }
+        return 1;
+    }
+    if (ftype == 0) {
+        /* Other management: AUTH / ASSOC_RESP / DEAUTH / DISASSOC / ACTION */
+        fRxFrames++;
+        if (fsub == 0xb0) {
+            fRxAuthResp++;
+        } else if (fsub == 0x10) {
+            fRxAssocResp++;
+            if (flen >= sizeof(fRxAssocSnap)) {
+                fRxAssocSnapLen = (uint32_t)sizeof(fRxAssocSnap);
+                memcpy(fRxAssocSnap, fr, sizeof(fRxAssocSnap));
+            } else if (flen > 0) {
+                fRxAssocSnapLen = flen;
+                memcpy(fRxAssocSnap, fr, flen);
+            }
+        } else if (fsub == 0xd0) {
+            fRxAction++;
+            fActCount++;
+            fActLen = flen;
+            uint32_t an = flen < sizeof(fActBuf) ?
+                          flen : (uint32_t)sizeof(fActBuf);
+            if (fr[1] & IEEE80211_FC1_PROTECTED)
+                memset(fActBuf, 0, sizeof(fActBuf));
+            else
+                memcpy(fActBuf, fr, an);
+        } else {
+            fRxOtherKinds++;
+        }
+        if (fIc != NULL) {
+            uint32_t inj0 = fRxInjected, fail0 = fRxInjectFail;
+            if (fInjectRx &&
+                (fsub == 0xd0 || fIc->ic_state >= IEEE80211_S_AUTH))
+                rxInjectNet80211(fr, flen, chan, rssi_dbm, false, NULL);
+            if (fRxInjected > inj0)
+                fMt7925ScanInjected++;
+            if (fRxInjectFail > fail0)
+                fMt7925ScanInjectFail++;
+        }
+        return 1;
+    }
+    if (ftype == 0x08) {
+        bool prot = (fc1 & IEEE80211_FC1_PROTECTED) != 0;
+        bool qos = (fc0 & 0x80u) != 0;
+        bool amsduBit = qos && flen >= 26 && (fr[24] & 0x80u) != 0;
+        bool fmtPad = gi.payloadFormat != 0;
+        fRxFrames++;
+        fRxData++;
+        fRxDataRssi = rssi_dbm;
+        fRxDataLen = flen;
+        fRxDataFc = (uint32_t)fc0 | ((uint32_t)fc1 << 8);
+        if (prot) {
+            fRxProt++;
+        } else if (flen >= 24) {
+            uint32_t hl = ieee80211_get_hdrlen(
+                (const struct ieee80211_frame *)fr);
+            if (hl >= 24 && hl + 15 <= flen) {
+                int kind = mtk_eapol_kind(fr + hl, flen - hl);
+                if (kind > 0) {
+                    fRxEapol++;
+                    if (kind <= 4)
+                        fRxEapolKind[kind - 1]++;
+                    noteEvent("EAPOL rx k%u len=%u st=%u",
+                              (unsigned)kind,
+                              (unsigned)(flen - hl),
+                              fIc != NULL ? (unsigned)fIc->ic_state : 9u);
+                }
+            }
+        }
+        if (amsduBit || fmtPad)
+            fRxAmsdu++;
+        if (fIc != NULL) {
+            bool hwdec = mwx7925RxdDecrypted(&gi);
+            uint32_t inj0 = fRxInjected, fail0 = fRxInjectFail;
+            if (fInjectRx && fIc->ic_state == IEEE80211_S_RUN) {
+                if (fmtPad) {
+                    /* Hardware split A-MSDU frame: remove the 2-byte pad
+                     * after the MAC header (Linux mt7921_mac_fill_rx /
+                     * MT7922 RX path) before net80211 amsdu_decap. */
+                    uint32_t hl = ieee80211_get_hdrlen(
+                        (const struct ieee80211_frame *)fr);
+                    if (flen >= 26u && hl + 2u <= flen &&
+                        flen - 2u <= sizeof(fMt7925RxTmp)) {
+                        memcpy(fMt7925RxTmp, fr, hl);
+                        memcpy(fMt7925RxTmp + hl, fr + hl + 2u,
+                               flen - hl - 2u);
+                        rxInjectNet80211(fMt7925RxTmp, flen - 2u, chan,
+                                         rssi_dbm, hwdec && prot, NULL);
+                    } else {
+                        fRxInjectFail++;
+                    }
+                } else if (flen <= sizeof(fMt7925RxTmp)) {
+                    rxInjectNet80211(fr, flen, chan, rssi_dbm,
+                                     hwdec && prot, NULL);
+                } else {
+                    fRxInjectFail++;
+                }
+            }
+            if (fRxInjected > inj0)
+                fRxDataInjected++;
+            if (fRxInjectFail > fail0)
+                (void)fail0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * P10-3b: drain the MT7925 RX data ring and inject beacon/probe-response
+ * frames into net80211 (scan-only phase).  Mirrors WTLWireless
+ * MtkScan.cpp pollRx()/mtkParseFrame()/rxRssi() using Mwx7925Rxd.h:
+ * RXD base 32B + groups (G4/G1/G2/G3/P-RXV [+G5]) + removePad gap,
+ * pkt type reclassification (NORMAL=2, NORMAL_MCU=8, SW FRAME 0x3801),
+ * RSSI from P-RXV RCPI via (rcpi-220)/2, channel from RXD3 CH_FREQ or IE.
+ */
+int MtkMwx::
+mwx7925PollRxScan()
+{
+    struct mtk_mwx_desc *d = (struct mtk_mwx_desc *)fDmaRx.desc.vaddr;
+    int n = 0;
+
+    if (fHwType != MWX_HW_MT7925 || d == NULL || fRxSlots == NULL ||
+        fDmaRx.count == 0)
+        return 0;
+    for (;;) {
+        uint32_t raw = regRead(fDmaRx.regbase + MT_DMA_DMA_IDX);
+        uint32_t last, idx, ctrl, plen;
+        uint8_t *buf;
+
+        if (raw == 0xffffffffU) {
+            fRxBusErr++;
+            break;
+        }
+        fRxRawDmaIdx = raw;
+        last = raw % fDmaRx.count;
+        idx = fDmaRx.cons;
+        ctrl = le32toh(d[idx].ctrl);
+        fRxLastCtrl = ctrl;
+        {
+            bool ddone = (ctrl & MT_DMA_CTL_DMA_DONE) != 0;
+            if (ddone) {
+                if (fRxDmaDoneSeen == 0)
+                    fRxDmaDoneSeen = 1;
+                if (idx == last)
+                    fRxDmaDoneOnly++;
+            } else {
+                if (idx == last)
+                    break;
+                if (fRxDmaDoneSeen != 0)
+                    break;
+                fRxIdxMismatch++;
+            }
+        }
+        plen = (ctrl >> MT_DMA_CTL_SD_LEN0_SHIFT) & MT_DMA_CTL_SD_LEN_MASK;
+        if (fRxSlots[idx].vaddr == NULL)
+            break;
+        buf = (uint8_t *)fRxSlots[idx].vaddr;
+
+        /* Release the ring entry before injecting (see mcuPollRing). */
+        {
+            uint32_t p = fDmaRx.prod;
+            d[p].buf0 = (uint32_t)fRxSlots[p].paddr;
+            d[p].buf1 = 0;
+            d[p].info = 0;
+            d[p].ctrl = htole32(mtk_rx_desc_ctrl(fHwType,
+                                                 MT_RX_DATA_BUF_SIZE));
+            __sync_synchronize();
+            fDmaRx.prod = (p + 1) % fDmaRx.count;
+            regWrite(fDmaRx.regbase + MT_DMA_CPU_IDX, fDmaRx.prod);
+        }
+        fDmaRx.cons = (idx + 1) % fDmaRx.count;
+        n++;
+        if (plen < MWX7925_RXD_BASE_BYTES || plen > MT_RX_DATA_BUF_SIZE)
+            continue;
+        if (plen > fRxMaxLen)
+            fRxMaxLen = plen;
+        (void)mwx7925HandleRxPacket(buf, plen);
+    }
+    return n;
+}
+
+/*
+ * P10-3b: synchronous MT7925 scan test for bring-up/validation (called at
+ * attach when preinit succeeded; analogous to MT7922 mwxScanTest).  Forces
+ * net80211 SCAN state, starts hw scan, polls MCU + data ring up to ~3.5 s,
+ * injects beacon/probe results and publishes MtkMt7925Scan and MtkScanNodes properties.
+ */
+int MtkMwx::
+mwx7925ScanTest(struct ieee80211com *ic, bool leaveScan)
+{
+    int rv;
+    bool oldInject;
+    enum ieee80211_state oldState;
+    int t;
+    char list[200];
+    int nscan = 0, li = 0;
+    struct ieee80211_node *ni;
+
+    if (fHwType != MWX_HW_MT7925 || ic == NULL)
+        return EINVAL;
+    oldInject = fInjectRx;
+    oldState = ic->ic_state;
+    fIc = ic;
+    ic->ic_state = IEEE80211_S_SCAN;
+    fInjectRx = true;
+    fRxFrames = fRxBeacons = fRxProbeResp = fRxOtherKinds = 0;
+    fRxInjected = fRxInjectFail = 0;
+    fMt7925ScanRxFrames = fMt7925ScanBcn = fMt7925ScanProbe = 0;
+    fMt7925ScanInjected = fMt7925ScanInjectFail = 0;
+    fMt7925ScanDone = false;
+    rv = mwx7925ScanStart(ic);
+    if (rv == 0) {
+        for (t = 0; t < 1750; t++) {
+            (void)mcuPollRx();
+            (void)mwx7925PollRxScan();
+            pollIrqAck();
+            if (fMt7925ScanDone)
+                break;
+            IODelay(2000);
+        }
+        if (!fMt7925ScanDone) {
+            fMt7925ScanTimeouts++;
+            (void)mwx7925ScanCancel();
+        } else {
+            fMt7925ScanDones++;
+        }
+        fMt7925ScanActive = false;
+    }
+    RB_FOREACH(ni, ieee80211_tree, &ic->ic_tree) {
+        if (ni->ni_esslen == 0 || ni->ni_chan == NULL)
+            continue;
+        nscan++;
+        if (nscan <= 4 && li < (int)sizeof(list) - 48) {
+            char s2[33];
+            int j, k = ni->ni_esslen > 32 ? 32 : ni->ni_esslen;
+            for (j = 0; j < k; j++) {
+                uint8_t c = ni->ni_essid[j];
+                s2[j] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+            }
+            s2[k] = '\0';
+            li += snprintf(list + li, sizeof(list) - (size_t)li,
+                           "%s%s(ch%u,rssi=%d)", li ? " | " : "", s2,
+                           (unsigned)ieee80211_chan2ieee(ic, ni->ni_chan),
+                           (int)ni->ni_rssi + MTK_MIN_DBM);
+        }
+    }
+    {
+        char dg[240];
+        snprintf(dg, sizeof(dg),
+                 "runs=%u done=%u timeout=%u bcn=%u probe=%u rx=%u inj=%u fail=%u beacons=%u seq=%u",
+                 (unsigned)fMt7925ScanRuns, (unsigned)fMt7925ScanDones,
+                 (unsigned)fMt7925ScanTimeouts, (unsigned)fMt7925ScanBcn,
+                 (unsigned)fMt7925ScanProbe, (unsigned)fMt7925ScanRxFrames,
+                 (unsigned)fMt7925ScanInjected, (unsigned)fMt7925ScanInjectFail,
+                 (unsigned)fMt7925ScanBeacons, (unsigned)fMt7925ScanSeqDone);
+        hwProp("MtkMt7925Scan", dg);
+    }
+    hwProp("MtkHwScan", rv == 0 ? "ok" : "unavailable:send");
+    hwProp("MtkScanDone", fMt7925ScanDone ? "ok (mt7925)" : "unavailable:timeout");
+    hwProp("MtkScanNodes", nscan ? list : "none");
+    reportRxTxProps();
+    fInjectRx = oldInject;
+    if (!leaveScan)
+        ic->ic_state = oldState;
+    XYLog("%s: mt7925 scan rv=%d done=%d rx=%u bcn=%u probe=%u inj=%u nodes=%d\n",
+          __FUNCTION__, rv, fMt7925ScanDone ? 1 : 0,
+          (unsigned)fMt7925ScanRxFrames, (unsigned)fMt7925ScanBcn,
+          (unsigned)fMt7925ScanProbe, (unsigned)fMt7925ScanInjected, nscan);
+    return rv;
 }
 
 /*
@@ -6264,6 +8695,17 @@ mcuSetDeepSleep(int ena)
     struct mtk_connac_config cfg;
     int seq;
 
+    if (fHwType == MWX_HW_MT7925) {
+        uint8_t req[MWX7925_CFG_CHIP_CONFIG_REQ_SIZE];
+        int seq;
+        if (!mwx7925CfgBuildDeepSleep(req, sizeof(req), ena != 0))
+            return EINVAL;
+        /* UNI CHIP_CONFIG clears the ACK bit (fire-and-forget), so do not
+         * wait for a response that never arrives. */
+        seq = mcuSendCmdNoWait(MWX7925_MCU_UNI_CMD_CHIP_CONFIG, req,
+                               sizeof(req));
+        return seq < 0 ? EIO : 0;
+    }
     memset(&cfg, 0, sizeof(cfg));
     snprintf((char *)cfg.data, sizeof(cfg.data), "KeepFullPwr %d", !ena);
     seq = mcuSendCmd(MCU_CE_CMD_CHIP_CONFIG, &cfg, sizeof(cfg));
@@ -6275,6 +8717,12 @@ mcuSetDeepSleep(int ena)
 int MtkMwx::
 mcuSetPsProfile(uint8_t ps_state)
 {
+    if (fHwType == MWX_HW_MT7925) {
+        /* Connac2 MCU_CE_CMD_SET_PS_PROFILE has no MT7925 equivalent in the
+         * reference paths; keep the station awake. */
+        (void)ps_state;
+        return 0;
+    }
     uint8_t req[2] = { 0 /* bss_idx */, ps_state };
     int seq = mcuSendCmd(MCU_CE_CMD_SET_PS_PROFILE, req, sizeof(req));
     return seq < 0 ? EIO : 0;
@@ -6303,6 +8751,15 @@ mcuSetHifSuspend(int suspend, int timeoutMs)
     req.hif_suspend.tag = htole16(UNI_HIF_CTRL_BASIC);
     req.hif_suspend.len = htole16((uint16_t)sizeof(req.hif_suspend));
     req.hif_suspend.suspend = (uint8_t)(suspend ? 1 : 0);
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-4e: Connac3 HIF_CTRL clears the ACK bit (Linux
+         * mt76_connac_mcu_set_hif_suspend(..., wait_resp=false)); send
+         * fire-and-forget instead of waiting for a response. */
+        int seq = mcuSendCmdNoWait(MWX7925_MCU_UNI_CMD_HIF_CTRL, &req,
+                                   sizeof(req));
+        (void)st; (void)timeoutMs;
+        return seq < 0 ? EIO : 0;
+    }
     rv = mcuSendWaitStatusT(MCU_UNI_CMD_HIF_CTRL, &req, sizeof(req), &st, timeoutMs);
     if (rv != 0)
         return rv;
@@ -6312,6 +8769,13 @@ mcuSetHifSuspend(int suspend, int timeoutMs)
 int MtkMwx::
 mcuSetMacEnable(int band, int enable)
 {
+    if (fHwType == MWX_HW_MT7925) {
+        /* Connac3 has no MCU_EXT_CMD_MAC_INIT_CTRL equivalent in the MT7925
+         * reference paths (OpenBSD skips set_mac_enable on MT7925; WTL does
+         * not use it); keep a no-op so callers cannot send a Connac2 command. */
+        (void)band; (void)enable;
+        return 0;
+    }
     uint8_t req[4] = { (uint8_t)enable, (uint8_t)band, 0, 0 };
     return mcuSendWait(MCU_EXT_CMD_MAC_INIT_CTRL, req, sizeof(req), NULL);
 }
@@ -6329,6 +8793,14 @@ mcuSetMacEnable(int band, int enable)
 int MtkMwx::
 mcuSetRtsThreshold(uint32_t len_thresh, uint32_t pkt_thresh)
 {
+    if (fHwType == MWX_HW_MT7925) {
+        uint8_t rreq[MWX7925_CFG_RTS_REQ_SIZE];
+        (void)pkt_thresh;   /* MT7925 BAND_CONFIG RTS TLV fixes pkt_thresh=2 */
+        if (!mwx7925CfgBuildRtsThresh(rreq, sizeof(rreq), 0, len_thresh))
+            return EINVAL;
+        return mcuSendWait(MWX7925_MCU_UNI_CMD_BAND_CONFIG, rreq,
+                           sizeof(rreq), NULL);
+    }
     struct {
         uint8_t prot_idx;
         uint8_t band;
@@ -6377,6 +8849,34 @@ mcuSetChannelDomain(struct ieee80211com *ic)
 
     if (ic == NULL)
         return EINVAL;
+    if (fHwType == MWX_HW_MT7925) {
+        uint8_t dom[16 + 40 * 8];
+        struct Mwx7925ChanDomainArgs da;
+        struct Mwx7925ChanDomainChan ch2[11], ch5[25];
+        static const uint8_t kCh2[11] = { 1,2,3,4,5,6,7,8,9,10,11 };
+        static const uint8_t kCh5[25] = {
+            36,40,44,48,52,56,60,64,100,104,108,112,116,
+            120,124,128,132,136,140,144,149,153,157,161,165
+        };
+        int32_t dlen;
+        memset(ch2, 0, sizeof(ch2));
+        memset(ch5, 0, sizeof(ch5));
+        for (int ci = 0; ci < 11; ci++) ch2[ci].hwValue = kCh2[ci];
+        for (int ci = 0; ci < 25; ci++) {
+            ch5[ci].hwValue = kCh5[ci];
+            ch5[ci].flags = (kCh5[ci] >= 52 && kCh5[ci] <= 144) ? 0x0au : 0u;
+        }
+        memset(&da, 0, sizeof(da));
+        da.alpha2[0] = 'U'; da.alpha2[1] = 'S';
+        da.bw2g = 0; da.bw5g = 3; da.bw6g = 3;
+        da.count2g = 11; da.count5g = 25; da.count6g = 0;
+        da.ch2g = ch2; da.ch5g = ch5; da.ch6g = NULL;
+        dlen = mwx7925ChanDomainBuild(dom, sizeof(dom), &da);
+        if (dlen < 0)
+            return EINVAL;
+        return mcuSendWait(MWX7925_MCU_UNI_CMD_SET_DOMAIN_INFO, dom,
+                           (size_t)dlen, NULL);
+    }
     memset(buf, 0, sizeof(buf));
     buf[0] = '0';   /* alpha2 "00" (OpenBSD sc_alpha2) */
     buf[1] = '0';
@@ -6658,6 +9158,10 @@ hwMacInit()
     int i, rv;
     char dg[40];
 
+    if (fHwType == MWX_HW_MT7925) {
+        hwProp("MtkMacInit", "skipped-mt7925");
+        return 0;
+    }
     hwProp("MtkMacInit", "probing");
     regRmw(MT_MDP_DCR1, 1536U << MT_MDP_DCR1_MAX_RX_LEN_SHIFT,
            MT_MDP_DCR1_MAX_RX_LEN_MASK);
@@ -6792,6 +9296,47 @@ mcuUniAddDev(bool enable)
     uint32_t st = 0;
     int rv;
 
+    if (fHwType == MWX_HW_MT7925) {
+        uint8_t dev[MWX7925_CFG_DEV_INFO_REQ_SIZE];
+        uint8_t bss[36];
+        uint8_t mac[6];
+        const uint8_t *src = fHaveMac ? fRealMac : kMtkStubMac;
+        if (fIc != NULL)
+            src = fIc->ic_myaddr;
+        memcpy(mac, src, 6);
+        if ((mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0)
+            memcpy(mac, fHaveMac ? fRealMac : kMtkStubMac, 6);
+        memset(dev, 0, sizeof(dev));
+        (void)mwx7925CfgBuildDevInfoActive(dev, sizeof(dev), 0, 0xff, 0,
+                                           enable, mac);
+        memset(bss, 0, sizeof(bss));
+        bss[0] = 0;
+        mwx7925TlvWriteHdr(bss + 4, MWX7925_UNI_BSS_INFO_BASIC,
+                           (uint16_t)MWX7925_BSS_BASIC_TLV_SIZE);
+        bss[8] = enable ? 1 : 0;
+        bss[11] = 0xff;
+        mwx7925PutLe32(bss + 12, MWX7925_BSS_CONN_TYPE_STA);
+        bss[16] = 1;
+        mwx7925PutLe16(bss + 24, 19);
+        mwx7925PutLe16(bss + 30, 19);
+        if (enable) {
+            rv = mcuSendWaitStatus(MWX7925_MCU_UNI_CMD_DEV_INFO_UPDATE,
+                                   dev, sizeof(dev), &st);
+            if (rv == 0 && st == 0)
+                rv = mcuSendWaitStatus(MWX7925_MCU_UNI_CMD_BSS_INFO_UPDATE,
+                                       bss, sizeof(bss), &st);
+        } else {
+            rv = mcuSendWaitStatus(MWX7925_MCU_UNI_CMD_BSS_INFO_UPDATE,
+                                   bss, sizeof(bss), &st);
+            if (rv == 0 && st == 0)
+                rv = mcuSendWaitStatus(MWX7925_MCU_UNI_CMD_DEV_INFO_UPDATE,
+                                       dev, sizeof(dev), &st);
+        }
+        fAddDevStatus = st;
+        hwProp("MtkAddDev", rv == 0 && st == 0 ? "ok" : "unavailable:mt7925");
+        return rv != 0 ? rv : (st == 0 ? 0 : EIO);
+    }
+
     memset(&dev_req, 0, sizeof(dev_req));
     memset(&basic_req, 0, sizeof(basic_req));
 
@@ -6847,6 +9392,55 @@ mcuUniAddDev(bool enable)
 int MtkMwx::
 mcuSetEdca(struct ieee80211com *ic)
 {
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-4u: Linux/MT7925 EDCA TLV queue order is VO,VI,BE,BK
+         * (queue 0..3); net80211 ic_edca_ac is WMM ACI order BE,BK,VI,VO
+         * (0..3), populated from the AP WME Parameter IE (or defaults).
+         * Map each queue to its net80211 AC and override defaults when
+         * valid, as WTLWireless edca() does. */
+        static const struct Mwx7925CfgEdcaParam def[4] = {
+            { 2, 2, 3, 47 },    /* VO */
+            { 2, 3, 4, 94 },    /* VI */
+            { 3, 4, 10, 0 },    /* BE */
+            { 7, 4, 10, 0 }     /* BK */
+        };
+        static const uint8_t toNet[4] = { 3, 2, 0, 1 };
+        struct Mwx7925CfgEdcaParam p[4];
+        uint8_t req[MWX7925_CFG_EDCA_REQ_SIZE];
+        char dg[160];
+        int rv, i, srcAp = 0;
+
+        for (i = 0; i < 4; i++) {
+            p[i] = def[i];
+            if (ic != NULL) {
+                const struct ieee80211_edca_ac_params *q =
+                    &ic->ic_edca_ac[toNet[i]];
+                if (q->ac_aifsn != 0 && q->ac_ecwmin != 0 &&
+                    q->ac_ecwmax != 0) {
+                    p[i].aifs = (uint8_t)q->ac_aifsn;
+                    p[i].cwMin = (uint8_t)q->ac_ecwmin;
+                    p[i].cwMax = (uint8_t)q->ac_ecwmax;
+                    p[i].txop = (uint16_t)q->ac_txoplimit;
+                    srcAp = 1;
+                }
+            }
+        }
+        if (mwx7925CfgBuildEdca(req, sizeof(req), 0, p) < 0)
+            return EINVAL;
+        rv = mcuSendWait(MWX7925_MCU_UNI_CMD_EDCA_UPDATE, req, sizeof(req), NULL);
+        hwProp("MtkSetTx", rv == 0 ? "ok" : "unavailable:send");
+        snprintf(dg, sizeof(dg),
+                 "%s src=%s aifs=%u/%u/%u/%u cw=%u-%u/%u-%u/%u-%u/%u-%u",
+                 rv == 0 ? "ok" : "unavailable", srcAp ? "ap" : "def",
+                 (unsigned)p[0].aifs, (unsigned)p[1].aifs,
+                 (unsigned)p[2].aifs, (unsigned)p[3].aifs,
+                 (unsigned)p[0].cwMin, (unsigned)p[0].cwMax,
+                 (unsigned)p[1].cwMin, (unsigned)p[1].cwMax,
+                 (unsigned)p[2].cwMin, (unsigned)p[2].cwMax,
+                 (unsigned)p[3].cwMin, (unsigned)p[3].cwMax);
+        hwProp("MtkEdca", dg);
+        return rv;
+    }
     struct mtk_edca {
         uint16_t cw_min, cw_max, txop, aifs;
         uint8_t guardtime, acm;
@@ -7027,6 +9621,9 @@ mtk_phy_mode_v2(struct ieee80211_node *ni)
 int MtkMwx::
 mcuUpdateBss(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
+    if (fHwType == MWX_HW_MT7925)
+        return mwx7925BssUpdate(ic, ni, true,
+                                ni != NULL && ni->ni_associd != 0, "update");
     struct {
         uint8_t bss_idx, pad[3];
         struct {
@@ -7172,6 +9769,230 @@ mcuUpdateBss(struct ieee80211com *ic, struct ieee80211_node *ni)
     return rv != 0 ? rv : (st != 0 ? EIO : 0);
 }
 
+/*
+ * UNI_BSS_INFO_BASIC association state update (Arxusion AirportMtkWlan
+ * mt7921_mcu_set_associated_bss): conn_state=0 on RUN, 1 when leaving.
+ * The firmware keeps per-BSS association state and the peer WCID together;
+ * without BSS-off + STA_REC remove on leave, the next AUTH reuses wcid 1 on
+ * a stale peer record and repeated reconnect cycles can wedge or coredump
+ * the MT7921/MT7922 firmware.
+ */
+int MtkMwx::
+mcuSetAssociatedBss(struct ieee80211com *ic, struct ieee80211_node *ni,
+                    bool associated)
+{
+    if (fHwType == MWX_HW_MT7925)
+        return mwx7925BssUpdate(ic, ni, true, associated, "assoc");
+    struct {
+        uint8_t bss_idx, pad[3];
+        struct {
+            uint16_t tag, len;
+            uint8_t active, omac_idx, hw_bss_idx, band_idx;
+            uint32_t conn_type;
+            uint8_t conn_state, wmm_idx;
+            uint8_t bssid[6];
+            uint16_t bmc_tx_wlan_idx;
+            uint16_t bcn_interval;
+            uint8_t dtim_period, phymode;
+            uint16_t sta_idx;
+            uint16_t nonht_basic_phy;
+            uint8_t phymode_ext, link_idx;
+        } __attribute__((packed)) basic;
+    } __attribute__((packed)) req;
+    uint8_t mode = 0;
+    uint16_t bcn = 100;
+    uint8_t dtim = 1;
+    uint32_t st = 0;
+    int rv;
+
+    if (ic == NULL || ni == NULL)
+        return EINVAL;
+    memset(&req, 0, sizeof(req));
+    req.bss_idx = 0;
+    req.basic.tag = htole16(UNI_BSS_INFO_BASIC);
+    req.basic.len = htole16((uint16_t)sizeof(req.basic));
+    req.basic.active = 1;
+    req.basic.conn_type = htole32(STA_TYPE_STA | NETWORK_INFRA);
+    req.basic.conn_state = associated ? 0 : 1;
+    if ((ni->ni_bssid[0] | ni->ni_bssid[1] | ni->ni_bssid[2] |
+         ni->ni_bssid[3] | ni->ni_bssid[4] | ni->ni_bssid[5]) != 0)
+        memcpy(req.basic.bssid, ni->ni_bssid, 6);
+    else
+        memcpy(req.basic.bssid, ni->ni_macaddr, 6);
+    req.basic.bmc_tx_wlan_idx = htole16(MWX_WTBL_RESERVED);
+    if (ni->ni_intval != 0)
+        bcn = ni->ni_intval;
+    if (ni->ni_dtimperiod != 0)
+        dtim = ni->ni_dtimperiod;
+    if (ni->ni_chan != NULL) {
+        if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan)) {
+            mode = PHY_MODE_B | PHY_MODE_G;
+            if (ieee80211_node_supports_ht(ni))
+                mode |= PHY_MODE_GN;
+        } else {
+            mode = PHY_MODE_A;
+            if (ieee80211_node_supports_ht(ni))
+                mode |= PHY_MODE_AN;
+            if (ieee80211_node_supports_vht(ni))
+                mode |= PHY_MODE_AC;
+        }
+    }
+    req.basic.bcn_interval = htole16(bcn);
+    req.basic.dtim_period = dtim;
+    req.basic.phymode = mode;
+    req.basic.sta_idx = htole16(MWX_WTBL_RESERVED);
+    req.basic.nonht_basic_phy = htole16(mtk_phy_mode_v2(ni));
+    rv = mcuSendWaitStatus(MCU_UNI_CMD_BSS_INFO_UPDATE, &req, sizeof(req), &st);
+    return rv != 0 ? rv : (st != 0 ? EIO : 0);
+}
+
+void MtkMwx::
+teardownPeer(struct ieee80211com *ic, const char *tag)
+{
+    uint8_t bss[6];
+    bool oldInject;
+    int brv, srv;
+
+    if (ic == NULL || ic->ic_bss == NULL || !fStaAdded)
+        return;
+    if (!fFwLoaded || !fDmaInited || fMcuCoredump > 0 || fInReinit ||
+        fSuspended)
+        return;
+    memcpy(bss, ic->ic_bss->ni_bssid, 6);
+    oldInject = fInjectRx;
+    fInjectRx = false;
+    brv = mcuSetAssociatedBss(ic, ic->ic_bss, false);
+    srv = mcuStaUpdate(ic, ic->ic_bss, false, false);
+    fInjectRx = oldInject;
+    if (srv == 0)
+        fStaAdded = false;
+    fKeyPairValid = false;
+    fKeyGroupValid = false;
+    memset(fTxBaActive, 0, sizeof(fTxBaActive));
+    memset(fTxBaActReq, 0, sizeof(fTxBaActReq));
+    memset(fTxBaStopReq, 0, sizeof(fTxBaStopReq));
+    fTxBaPortSeen = 0;
+    noteEvent("LEAVE %s b=%02x%02x%02x off=%d sta=%d",
+              tag ? tag : "?", bss[0], bss[1], bss[2], brv, srv);
+}
+
+static void
+mtkRecoverThread(thread_call_param_t p0, thread_call_param_t)
+{
+    MtkMwx *self = (MtkMwx *)p0;
+    if (self != NULL)
+        self->crashRecoveryThread();
+}
+
+/* Diagnostic: execute the same shutdownLeave() path used by
+ * AirportMtk7922::systemWillShutdown() from a thread_call thread so the
+ * leave TXS can be confirmed before an experiment reboot. */
+static void
+mtkShutdownLeaveThread(thread_call_param_t p0, thread_call_param_t)
+{
+    MtkMwx *self = (MtkMwx *)p0;
+    if (self != NULL)
+        self->shutdownLeave();
+}
+
+void MtkMwx::
+crashRecoveryThread()
+{
+    serviceCrashRecovery();
+    fRecoverScheduled = false;
+}
+
+/*
+ * Firmware crash recovery (OpenBSD mwx_reset / Arxusion fullreset):
+ * MCU_EVENT_COREDUMP, firmware SER STOP_DMA status or repeated MCU command
+ * timeouts leave the MCU dead (all later commands fail/timeout).  Do a full
+ * WFSYS reset + firmware reload via hwReinitFull() and replay the native
+ * driver-reset lifecycle notifications so WCL/airportd rescan and rejoin.
+ * Runs on a thread_call thread (not the controller workloop) because the
+ * WCL lifecycle notifications take the WCL command gate.
+ */
+void MtkMwx::
+serviceCrashRecovery()
+{
+    uint64_t t0;
+    uint32_t reason, cd, st0;
+    bool wasUp;
+    int rv;
+
+    if (!fCrashPending || fInReinit || fIc == NULL || !fHwMapped ||
+        fSuspended)
+        return;
+    /* P10-4e: MT7925 uses the same full WFSYS reset + firmware reload +
+     * preinit path (hwReinitFull has a Connac3 branch). */
+    fLastRecoverTick = mach_absolute_time();
+    fCrashPending = false;
+    reason = fCrashReason;
+    cd = fMcuCoredump;
+    st0 = (uint32_t)fIc->ic_state;
+    wasUp = (fIc->ic_if.if_flags & IFF_UP) != 0;
+    t0 = mach_absolute_time();
+    noteEvent("RECOVER #%u r=%u cd=%u st=%u",
+              (unsigned)(fCrashRecoveries + 1), (unsigned)reason,
+              (unsigned)cd, (unsigned)st0);
+    MTK_ERR("RECOVER #%u r=%u cd=%u st=%u\n",
+            (unsigned)(fCrashRecoveries + 1), (unsigned)reason,
+            (unsigned)cd, (unsigned)st0);
+    /* No over-the-air leave here: with a dead MCU it cannot be sent, and
+     * with a live one it perturbs the AP (DEAUTH r=6 + WCLleave race)
+     * without avoiding its stale window (see 22:02 test). */
+    fInReinit = true;
+    /* Use mgt=-1 so net80211 performs local teardown without sending mgmt
+     * frames to a dead/stale AP (teardownPeer is skipped while fInReinit). */
+    if (fIc->ic_state != IEEE80211_S_INIT)
+        ieee80211_new_state(fIc, IEEE80211_S_INIT, -1);
+    if (fIc->ic_if.if_flags & IFF_RUNNING)
+        fIc->ic_if.if_flags &= ~IFF_RUNNING;
+    fScanActive = false;
+    fScanPending = false;
+    fScanFastPending = false;
+    fScanRestartReq = false;
+    fScanTargetOnly = false;
+    fScanTargetTried = false;
+    fBgScanActive = 0;
+    fBgScanReq = 0;
+#ifdef AIRPORT_WCL
+    mtk_wcl_notify(fIc, IEEE80211_EVT_DRIVER_STOPPED);
+    mtk_wcl_notify(fIc, IEEE80211_EVT_DRIVER_RESET_BEGIN);
+#endif
+    rv = hwReinitFull();
+    if (rv == 0 && wasUp) {
+        bool deferD = fDeferDisable;
+        fDeferDisable = false;
+        if (!deferD && (fIc->ic_if.if_flags & IFF_UP))
+            fIc->ic_if.if_flags |= IFF_RUNNING;
+        fCrashRecoveries++;
+        fMcuTimeoutStreak = 0;
+        fCrashReason = 0;
+        fCrashReported = false;
+        if (fHwType != MWX_HW_MT7925)
+            macApplyRtsThresh("recover");
+        noteEvent("RECOVER ok #%u ms=%llu%s",
+                  (unsigned)fCrashRecoveries,
+                  (unsigned long long)
+                  ((mach_absolute_time() - t0) / 1000000ULL),
+                  deferD ? " defer" : "");
+        MTK_ERR("RECOVER ok #%u ms=%llu%s\n",
+                (unsigned)fCrashRecoveries,
+                (unsigned long long)
+                ((mach_absolute_time() - t0) / 1000000ULL),
+                deferD ? " defer" : "");
+#ifdef AIRPORT_WCL
+        mtk_wcl_notify(fIc, IEEE80211_EVT_DRIVER_READY);
+#endif
+    } else {
+        fCrashPending = true;
+        fDeferDisable = false;
+        noteEvent("RECOVER fail rv=%d", rv);
+        MTK_ERR("RECOVER fail rv=%d\n", rv);
+    }
+    fInReinit = false;
+}
+
 /* UNI BSS_INFO_UPDATE / UNI_BSS_INFO_PS (Linux mt7921_mcu_uni_bss_ps). */
 int MtkMwx::
 mcuUniBssPs(uint8_t ps_state)
@@ -7183,6 +10004,12 @@ mcuUniBssPs(uint8_t ps_state)
             uint8_t ps_state, pad[3];
         } __attribute__((packed)) ps;
     } __attribute__((packed)) req;
+
+    if (fHwType == MWX_HW_MT7925) {
+        /* MT7925 BSS PS TLV not wired yet; keep station awake. */
+        (void)ps_state;
+        return 0;
+    }
     uint32_t st = 0;
     int rv;
 
@@ -7469,6 +10296,109 @@ mwxTxFrame(struct ieee80211com *ic, mbuf_t m, struct ieee80211_node *ni)
     }
     if (type_raw == IEEE80211_FC0_TYPE_DATA && fTxForceQidx >= 0)
         q_idx = (uint8_t)fTxForceQidx;
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-4a: MT7925 Connac3 TXWI (32B) + hardware TXP (32B) via
+         * Mwx7925Txwi.h/Mwx7925Txp.h, mirroring WTLWireless txQueue/txMgmt
+         * and mt7925-macos m3Tx.  Payload stays at +sizeof(mtk_txwi_hdr)
+         * (64B), TXP ptr[0] points to it, descriptor covers 64B TXD+TXP. */
+        struct Mwx7925TxwiParams tp;
+        struct Mwx7925Txwi txwi;
+        struct Mwx7925TxpSeg seg;
+        uint8_t txhdr[MWX7925_TXWI_TXP_SIZE_BYTES];
+        uint16_t token;
+        bool wantStatus;
+        uint8_t ac;
+
+        memset(&tp, 0, sizeof(tp));
+        tp.frame.data = (const uint8_t *)wh;
+        tp.frame.len = (uint32_t)flen;
+        tp.frame.fc = (uint16_t)fc0 | ((uint16_t)fc1 << 8);
+        tp.frame.hdrLen = hdrlen;
+        tp.frame.tid = tx_tid;
+        tp.frame.seqCtrl = 0;
+        tp.frame.multicast = multicast ? true : false;
+        tp.frame.is8023 = false;
+        tp.frame.staWme = false;
+        tp.frame.useMinRate = !use_hw_ra;
+        tp.frame.injected = false;
+        tp.frame.robustMgmt = false;
+        tp.wlanIdx = fTxWcid;
+        tp.omacIdx = 0;
+        tp.bandIdx = 0xff;          /* BAND_AUTO */
+        tp.wmmIdx = 0;
+        if (type_raw == IEEE80211_FC0_TYPE_DATA)
+            ac = (uint8_t)(3u - (q_idx & 0x3u));
+        else
+            ac = 0;                 /* mgmt/ctrl -> q_idx 3 (VO) */
+        tp.ac = ac;
+        /* P10-4v: match the MT7922 TXS policy (mgmt/ctrl always, DATA
+         * only while an ICMP ping is pending / forced) so ordinary small
+         * DATA frames keep PID=0 and stay eligible for TX A-MPDU. */
+        wantStatus = mwx7925TxwiWantStatus(
+            type_raw == IEEE80211_FC0_TYPE_DATA, (uint32_t)flen,
+            gMtkIcmp.pending != 0, fTxNoStatus != 0, fTxForceStatus != 0);
+        tp.pid = wantStatus ? (uint8_t)pid : 0u;
+        tp.psd = false;
+        tp.deauthOnAc = false;
+        tp.beacon = false;
+        tp.inbandDisc = false;
+        tp.nanVif = false;
+        tp.noAck = false;
+        tp.wcidAmsdu = false;
+        tp.hasKey = fHwCrypto && ((fc1 & IEEE80211_FC1_PROTECTED) != 0);
+        tp.keyAesCmac = false;
+        tp.vifPresent = true;
+        tp.vifMld = false;
+        tp.mcastRatesIdx = 0;
+        tp.beaconRatesIdx = 0;
+        tp.basicRatesIdx = (uint8_t)(MWX7925_TXWI_BASIC_RATES_TBL + 4u);
+        tp.isMmio = true;
+        tp.isMt7928 = false;
+        if (!mwx7925TxwiBuild(&tp, &txwi))
+            return EINVAL;
+        token = (uint16_t)((++fTxSeq) & 0x7fff);
+        if (token == 0)
+            token = 1;
+        seg.addr = (uint64_t)b->paddr + sizeof(struct mtk_txwi_hdr);
+        seg.len = (uint32_t)flen;
+        if (!mwx7925TxwiTxpPack(&txwi, token, &seg, 1, txhdr))
+            return EINVAL;
+        memcpy(b->vaddr, txhdr, sizeof(txhdr));
+        __sync_synchronize();
+        d = (struct mtk_mwx_desc *)fDmaTx.desc.vaddr;
+        d[idx].buf0 = (uint32_t)b->paddr;
+        d[idx].buf1 = 0;
+        d[idx].info = 0;
+        d[idx].ctrl = htole32(MT_DMA_CTL_SD_LEN0((uint32_t)sizeof(struct mtk_txwi_hdr)) |
+                              MT_DMA_CTL_LAST_SEC0);
+        __sync_synchronize();
+        fDmaTx.prod = (idx + 1) % fDmaTx.count;
+        regWrite(fDmaTx.regbase + MT_DMA_CPU_IDX, fDmaTx.prod);
+#ifdef MTK_DIAG
+        fTxSubmitTick[pid & 0x7f] = mach_absolute_time();
+#endif
+        fTxFrames++;
+        fTxOk++;
+        if (type_raw == IEEE80211_FC0_TYPE_DATA) {
+            fTxData++;
+#ifdef AIRPORT_WCL
+            if (fIc != NULL &&
+                !((fc0 & IEEE80211_FC0_SUBTYPE_MASK) &
+                  IEEE80211_FC0_SUBTYPE_NODATA))
+                ++fIc->ic_wcl_tx_packets[ieee80211_wcl_ac(tx_tid)];
+#endif
+        } else {
+            fTxMgmt++;
+        }
+        fTxBytes += (uint32_t)flen;
+        fTxLastLen = (uint32_t)flen;
+        fTxLastRate = (tp.frame.useMinRate || multicast ||
+                       type_raw != IEEE80211_FC0_TYPE_DATA) ? 18u : 0u;
+        fTxLastFc[0] = fc0;
+        fTxLastFc[1] = fc1;
+        fTxLastPid = pid;
+        return 0;
+    }
     v0 = ((uint32_t)(flen + MT_TXD_SIZE) & MT_TXD0_TX_BYTES_MASK) |
          ((fExpPktFmt >= 0) ? ((uint32_t)fExpPktFmt << 23) : MT_TX_TYPE_CT) |
          MT_TXD0_Q_IDX(q_idx);
@@ -7576,7 +10506,9 @@ mwxTxFrame(struct ieee80211com *ic, mbuf_t m, struct ieee80211_node *ni)
             }
         }
     }
+#ifdef MTK_DIAG
     fTxSubmitTick[pid & 0x7f] = mach_absolute_time();
+#endif
 
     fTxFrames++;
     fTxOk++;
@@ -7661,7 +10593,9 @@ startTx(struct _ifnet *ifp)
                     dp = tmp;
                 }
                 if (dp != NULL) {
+#ifdef MTK_DIAG
                     mtk_tcp_diag_tx_pkt(dp, mlen);
+#endif
                     if (mtk_icmp_diag_is_req_pkt(dp, mlen)) {
                         fTxForceFixed = false;  /* fixed-rate ping experiment done */
                         fTxPingSeq++;
@@ -7680,7 +10614,9 @@ startTx(struct _ifnet *ifp)
                         gMtkIcmp.icmp_kick_us = -1;
                         gMtkIcmp.icmp_dma_us = -1;
                         gMtkIcmp.icmp_dma_first_us = -1;
-                    } else if (mlen >= 46 && dp[12] == 0x08 && dp[13] == 0x00 &&
+                    }
+#ifdef MTK_DIAG
+                    else if (mlen >= 46 && dp[12] == 0x08 && dp[13] == 0x00 &&
                                dp[23] == 17 &&
                                dp[36] == 0x27 && dp[37] == 0x0f &&
                                dp[42] == 'M' && dp[43] == 'T' &&
@@ -7747,6 +10683,20 @@ startTx(struct _ifnet *ifp)
                                dp[23] == 17 &&
                                dp[36] == 0x27 && dp[37] == 0x0f &&
                                dp[42] == 'M' && dp[43] == 'T' &&
+                               dp[44] == 'C' && dp[45] == 'D') {
+                        /* MTCD: inject a simulated firmware-crash trigger to
+                         * exercise the RECOVER path on real hardware. */
+                        if (fFwLoaded && fDmaInited && !fInReinit &&
+                            !fCrashPending) {
+                            fCrashPending = true;
+                            fCrashReason = 9;
+                            noteEvent("MTCD test st=%u",
+                                      fIc ? (unsigned)fIc->ic_state : 9u);
+                        }
+                    } else if (mlen >= 47 && dp[12] == 0x08 && dp[13] == 0x00 &&
+                               dp[23] == 17 &&
+                               dp[36] == 0x27 && dp[37] == 0x0f &&
+                               dp[42] == 'M' && dp[43] == 'T' &&
                                dp[44] == 'X' && dp[45] == 'D') {
                         /* MTXD<0|1>: capture last protected DATA frame
                          * descriptor in SW CCMP mode (baseline compare). */
@@ -7791,6 +10741,24 @@ startTx(struct _ifnet *ifp)
                         uint8_t c = dp[46];
                         if (c >= '0' && c <= '4')
                             fPmReq = c - '0';
+                    } else if (mlen >= 47 && dp[12] == 0x08 && dp[13] == 0x00 &&
+                               dp[23] == 17 &&
+                               dp[36] == 0x27 && dp[37] == 0x0f &&
+                               dp[42] == 'M' && dp[43] == 'T' &&
+                               dp[44] == 'L' && dp[45] == 'V') {
+                        /* MTLV: run shutdownLeave() on a thread_call thread
+                         * so the leave ACK (SHUTDOWN dis/dea TXS) can be
+                         * confirmed before an experiment reboot. */
+                        noteEvent("MTLV req st=%u",
+                                  (unsigned)(fIc ? fIc->ic_state : 99u));
+                        if (fShutdownLeaveCall == NULL)
+                            fShutdownLeaveCall =
+                                thread_call_allocate(mtkShutdownLeaveThread,
+                                                     (thread_call_param_t)this);
+                        if (fShutdownLeaveCall != NULL)
+                            thread_call_enter(fShutdownLeaveCall);
+                        else
+                            noteEvent("MTLV alloc fail");
                     } else if (mlen >= 58 && dp[12] == 0x08 && dp[13] == 0x00 &&
                                dp[23] == 17 &&
                                dp[36] == 0x27 && dp[37] == 0x0f &&
@@ -8187,6 +11155,7 @@ startTx(struct _ifnet *ifp)
                             hwProp("MtkTxBaCap", "disabled");
                         }
                     }
+#endif /* MTK_DIAG */
                 }
             }
         }
@@ -8298,6 +11267,65 @@ mcuSetChannel(struct ieee80211com *ic, struct ieee80211_node *ni)
         ni->ni_chan->ic_freq == 0)
         return EINVAL;
     chan = ni->ni_chan;
+    if (fHwType == MWX_HW_MT7925) {
+        struct Mwx7925BssChctxArgs ca;
+        uint8_t cbuf[64];
+        uint8_t ctrl = (uint8_t)ieee80211_mhz2ieee(chan->ic_freq, chan->ic_flags);
+        uint8_t center = ctrl;
+        uint8_t bw = MWX7925_BSS_BW_20MHZ;
+        uint8_t band = IEEE80211_IS_CHAN_2GHZ(chan) ? 1 : 2;
+        chw = ni->ni_chw;
+        if (chw == IEEE80211_CHAN_WIDTH_160 && chan->ic_center_freq1 != 0) {
+            center = (uint8_t)ieee80211_mhz2ieee(chan->ic_center_freq1, chan->ic_flags);
+            bw = MWX7925_BSS_BW_160MHZ;
+        } else if (chw == IEEE80211_CHAN_WIDTH_80 && chan->ic_center_freq1 != 0) {
+            center = (uint8_t)ieee80211_mhz2ieee(chan->ic_center_freq1, chan->ic_flags);
+            bw = MWX7925_BSS_BW_80MHZ;
+        } else if (chw == IEEE80211_CHAN_WIDTH_40 && chan->ic_center_freq1 != 0) {
+            center = (uint8_t)ieee80211_mhz2ieee(chan->ic_center_freq1, chan->ic_flags);
+            bw = MWX7925_BSS_BW_40MHZ;
+        }
+        if (fCurChanValid && fCurChan == ctrl && fCurChanCenter == center &&
+            fCurChanBw == bw) {
+            snprintf(dg, sizeof(dg),
+                     "ok ch=%u cc=%u bw=%u band=%u rv=0 (cached)",
+                     (unsigned)ctrl, (unsigned)center, (unsigned)bw,
+                     (unsigned)band);
+            hwProp("MtkChanSet", dg);
+            return 0;
+        }
+        memset(&ca, 0, sizeof(ca));
+        ca.bssIdx = 0;
+        ca.controlChannel = ctrl;
+        ca.centerChan = center;
+        ca.centerChan2 = 0;
+        ca.bw = bw;
+        ca.txStreams = nss;
+        ca.rxStreams = nss;
+        ca.htOpInfo = (bw != MWX7925_BSS_BW_20MHZ) ? 4 : 0;
+        ca.band = band;
+        memset(cbuf, 0, sizeof(cbuf));
+        if (mwx7925BssBuildChctx(cbuf, sizeof(cbuf), &ca) < 0)
+            return EINVAL;
+        rv = mcuSendWait(MWX7925_MCU_UNI_CMD_BSS_INFO_UPDATE, cbuf,
+                         MWX7925_BSS_CHCTX_REQ_SIZE, NULL);
+        fCurChan = ctrl;
+        if (rv == 0) {
+            fCurChanCenter = center;
+            fCurChanBw = bw;
+            fCurChanValid = true;
+        } else {
+            fCurChanValid = false;
+        }
+        snprintf(dg, sizeof(dg), "%s ch=%u cc=%u bw=%u band=%u rv=%d",
+                 rv == 0 ? "ok" : "unavailable", (unsigned)ctrl,
+                 (unsigned)center, (unsigned)bw, (unsigned)band, rv);
+        hwProp("MtkChanSet", dg);
+        XYLog("%s: mt7925 chctx ch=%u cc=%u bw=%u band=%u rv=%d\n",
+              __FUNCTION__, (unsigned)ctrl, (unsigned)center,
+              (unsigned)bw, (unsigned)band, rv);
+        return rv;
+    }
     memset(&req, 0, sizeof(req));
     req.control_ch = (uint8_t)ieee80211_mhz2ieee(chan->ic_freq, chan->ic_flags);
     req.center_ch = req.control_ch;
@@ -8388,6 +11416,169 @@ mcuStaUpdate(struct ieee80211com *ic, struct ieee80211_node *ni, bool add, bool 
 
     if (ic == NULL || ni == NULL)
         return EINVAL;
+    if (fHwType == MWX_HW_MT7925) {
+        uint8_t buf[512];
+        struct Mwx7925TlvBuf lb;
+        struct Mwx7925StaBasicArgs ba;
+        struct Mwx7925StaPhyArgs pa;
+        struct Mwx7925StaVhtArgs va;
+        struct Mwx7925StaStateArgs sa;
+        struct Mwx7925StaHdrTransArgs ha;
+        uint8_t wcid = fTxWcid;
+        uint16_t aid = (uint16_t)IEEE80211_AID(ni->ni_associd);
+        bool ht = add && ieee80211_node_supports_ht(ni);
+        bool vht = add && ieee80211_node_supports_vht(ni);
+        bool g2 = (ni->ni_chan != NULL &&
+                   ni->ni_chan != IEEE80211_CHAN_ANYC &&
+                   IEEE80211_IS_CHAN_2GHZ(ni->ni_chan));
+        uint16_t apBasicRate = 0, apLegacy = 0;
+        uint8_t ampdu_param = ni->ni_ampdu_param & 0x1f;
+        uint8_t rxmcs[10];
+        uint8_t af, mm;
+        uint32_t st = 0, off;
+        int rv, mi;
+
+        if (ampdu_param == 0)
+            ampdu_param = (uint8_t)(ic->ic_ampdu_params & 0x1f);
+        mwx7925StaApRates(ni->ni_rates.rs_rates, ni->ni_rates.rs_nrates,
+                          g2, &apBasicRate, &apLegacy);
+        memset(buf, 0, sizeof(buf));
+        mwx7925TlvBufInit(&lb, buf + MWX7925_STA_REQ_HDR_SIZE,
+                          sizeof(buf) - MWX7925_STA_REQ_HDR_SIZE);
+        memset(&ba, 0, sizeof(ba));
+        ba.connType = MWX7925_STA_CONN_TYPE_INFRA_AP;
+        ba.connState = add ? MWX7925_STA_CONN_STATE_PORT_SECURE :
+                             MWX7925_STA_CONN_STATE_DISCONNECT;
+        ba.qos = (ni->ni_flags & IEEE80211_NODE_QOS) ? 1 : 0;
+        ba.aid = aid;
+        if ((ni->ni_macaddr[0] | ni->ni_macaddr[1] | ni->ni_macaddr[2] |
+             ni->ni_macaddr[3] | ni->ni_macaddr[4] | ni->ni_macaddr[5]) != 0)
+            mwx7925McuCopy(ba.peerAddr, ni->ni_macaddr, 6);
+        else
+            mwx7925McuCopy(ba.peerAddr, ni->ni_bssid, 6);
+        ba.extraInfo = (uint16_t)(MWX7925_STA_EXTRA_INFO_VER |
+                        ((add && isnew) ? MWX7925_STA_EXTRA_INFO_NEW : 0));
+        if (mwx7925StaAddBasic(&lb, &ba) == NULL)
+            return ENOSPC;
+        if (add) {
+            memset(&pa, 0, sizeof(pa));
+            pa.basicRate = apBasicRate;
+            pa.phyType = (uint8_t)((g2 ? 0x03u : (1u << 3)) |
+                                   (ht ? (1u << 4) : 0) |
+                                   (vht ? (1u << 5) : 0));
+            af = (uint8_t)(ampdu_param & 3);
+            mm = (uint8_t)((ampdu_param >> 2) & 7);
+            if (vht) {
+                uint8_t vaf = (uint8_t)((ni->ni_vhtcaps >>
+                    IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT) & 7);
+                if (vaf > af)
+                    af = vaf;
+            }
+            pa.ampdu = (uint8_t)((af & 3) | (mm << 2));
+            pa.maxAmpduLen = af;
+            if (mwx7925StaAddPhy(&lb, &pa) == NULL)
+                return ENOSPC;
+            if (ht) {
+                bool chbw = ni->ni_chw != 0;
+                uint16_t htmask = (uint16_t)(0x0001 | (chbw ? 0x0002 : 0) |
+                    0x000c | 0x0020 | (chbw ? 0x0040 : 0) | 0x0080 | 0x0300);
+                uint16_t htc = (uint16_t)ni->ni_htcaps & htmask;
+                if (mwx7925StaAddHt(&lb, htc) == NULL)
+                    return ENOSPC;
+            }
+            if (vht) {
+                uint16_t rxmap = ni->ni_vht_mcsinfo.rx_mcs_map;
+                uint16_t txmap = ni->ni_vht_mcsinfo.tx_mcs_map;
+                memset(&va, 0, sizeof(va));
+                if (rxmap == 0 && txmap == 0) {
+                    rxmap = ic->ic_vht_rx_mcs_map;
+                    txmap = ic->ic_vht_tx_mcs_map;
+                }
+                va.vhtCap = (uint32_t)ni->ni_vhtcaps &
+                    (0x3u | 0x10u | 0x20u | 0x80u | 0x700u | (7u << 23));
+                va.rxMcsMap = (uint16_t)(rxmap | 0xfff0);
+                va.txMcsMap = (uint16_t)(txmap | 0xfff0);
+                if (mwx7925StaAddVht(&lb, &va) == NULL)
+                    return ENOSPC;
+            }
+            memset(rxmcs, 0, sizeof(rxmcs));
+            if (ht) {
+                for (mi = 0; mi < 10; mi++)
+                    rxmcs[mi] = ni->ni_rxmcs[mi];
+            }
+            if (mwx7925StaAddRaInfo(&lb, apLegacy,
+                                    ht ? rxmcs : NULL) == NULL)
+                return ENOSPC;
+            memset(&sa, 0, sizeof(sa));
+            sa.state = (aid != 0) ? 2 : 0;
+            if (vht && ni->ni_chw != 0) {
+                uint8_t bwcode;
+                uint8_t rx_nss;
+                uint16_t vmap = ni->ni_vht_mcsinfo.rx_mcs_map ?
+                    le16toh(ni->ni_vht_mcsinfo.rx_mcs_map) :
+                    le16toh(ic->ic_vht_rx_mcs_map);
+                uint8_t max_nss = (fNicNss >= 1 && fNicNss <= 4) ?
+                                  (uint8_t)fNicNss : 1;
+                switch (ni->ni_chw) {
+                case IEEE80211_CHAN_WIDTH_40:
+                    bwcode = MWX7925_BSS_BW_40MHZ; break;
+                case IEEE80211_CHAN_WIDTH_80:
+                    bwcode = MWX7925_BSS_BW_80MHZ; break;
+                case IEEE80211_CHAN_WIDTH_160:
+                    bwcode = MWX7925_BSS_BW_160MHZ; break;
+                default:
+                    bwcode = MWX7925_BSS_BW_20MHZ; break;
+                }
+                rx_nss = mwx7925StaVhtNss(vmap, max_nss);
+                sa.vhtOpmode = mwx7925StaVhtOpmode(bwcode, rx_nss);
+            }
+            if (mwx7925StaAddStateV2(&lb, &sa) == NULL)
+                return ENOSPC;
+            if (sa.state != 0) {
+                uint8_t *ml = mwx7925TlvBufAdd(&lb, MWX7925_STA_REC_MLD, 28);
+                if (ml == NULL)
+                    return ENOSPC;
+                mwx7925McuCopy(ml + 4, ni->ni_bssid, 6);
+                mwx7925PutLe16(ml + 10, wcid);
+                mwx7925PutLe16(ml + 14, wcid);
+                ml[16] = 1;
+                mwx7925PutLe16(ml + 20, wcid);
+                ml[22] = 0;
+            }
+        }
+        memset(&ha, 0, sizeof(ha));
+        ha.fromDs = 0;
+        ha.toDs = 1;
+        ha.disRxHdrTran = 1;
+        if (mwx7925StaAddHdrTrans(&lb, &ha) == NULL)
+            return ENOSPC;
+        off = MWX7925_STA_REQ_HDR_SIZE + lb.used;
+        mwx7925StaFillReqHdr(buf, 0, 0, wcid, lb.count);
+        rv = mcuSendWaitStatus(MWX7925_MCU_UNI_CMD_STA_REC_UPDATE, buf, off, &st);
+        fStaStatus = st;
+        if (rv == 0 && st == 0)
+            fStaAdded = add;
+        {
+            char hex[32], dgm[192];
+            int hi;
+            for (hi = 0; hi < (int)fMcuLastRspLen && hi < 12; hi++)
+                snprintf(hex + hi * 2, 3, "%02x", fMcuLastRsp[hi]);
+            hex[hi * 2] = '\0';
+            snprintf(dgm, sizeof(dgm),
+                     "%s wcid=%u add=%d status=0x%x rv=%d len=%u seq=%u rsp=%s mac=%02x%02x%02x%02x%02x%02x bss=%02x%02x%02x%02x%02x%02x",
+                     (rv == 0 && st == 0) ? "ok" : "unavailable",
+                     (unsigned)wcid, add ? 1 : 0, (unsigned)st, rv,
+                     (unsigned)off, (unsigned)fMcuLastSeq, hex,
+                     ni->ni_macaddr[0], ni->ni_macaddr[1], ni->ni_macaddr[2],
+                     ni->ni_macaddr[3], ni->ni_macaddr[4], ni->ni_macaddr[5],
+                     ni->ni_bssid[0], ni->ni_bssid[1], ni->ni_bssid[2],
+                     ni->ni_bssid[3], ni->ni_bssid[4], ni->ni_bssid[5]);
+            hwProp("MtkStaUpd", dgm);
+        }
+        XYLog("%s: MT7925 STA_REC_UPDATE add=%d new=%d rv=%d status=0x%x\n",
+              __FUNCTION__, add ? 1 : 0, isnew ? 1 : 0, rv, (unsigned)st);
+        return rv != 0 ? rv : (st == 0 ? 0 : EIO);
+    }
     /* Linux STA_REC_BASIC.aid / WTBL partial_aid carry the AP-assigned AID
      * (vif->cfg.aid) so firmware's TIM/DTIM/power-save bookkeeping matches
      * the BSS we are associated with. Available from the assoc response on;
@@ -8644,6 +11835,34 @@ mcuStaBssUpdate(struct ieee80211com *ic, struct ieee80211_node *ni)
 
     if (ic == NULL || ni == NULL)
         return EINVAL;
+    if (fHwType == MWX_HW_MT7925) {
+        uint8_t b2[64];
+        struct Mwx7925TlvBuf lb;
+        struct Mwx7925StaHdrTransArgs ha;
+        uint32_t st = 0, off2;
+        int rv;
+
+        memset(b2, 0, sizeof(b2));
+        mwx7925TlvBufInit(&lb, b2 + MWX7925_STA_REQ_HDR_SIZE,
+                          sizeof(b2) - MWX7925_STA_REQ_HDR_SIZE);
+        memset(&ha, 0, sizeof(ha));
+        ha.fromDs = 0;
+        ha.toDs = 1;
+        ha.disRxHdrTran = 1;
+        if (mwx7925StaAddHdrTrans(&lb, &ha) == NULL)
+            return ENOSPC;
+        off2 = MWX7925_STA_REQ_HDR_SIZE + lb.used;
+        mwx7925StaFillReqHdr(b2, 0, 0, (uint16_t)MWX_WTBL_RESERVED, lb.count);
+        rv = mcuSendWaitStatus(MWX7925_MCU_UNI_CMD_STA_REC_UPDATE, b2, off2, &st);
+        snprintf(dg, sizeof(dg),
+                 "%s wcid=%u status=0x%x rv=%d len=%u bss=%02x:%02x:%02x:%02x:%02x:%02x",
+                 (rv == 0 && st == 0) ? "ok" : "unavailable",
+                 (unsigned)MWX_WTBL_RESERVED, (unsigned)st, rv, (unsigned)off2,
+                 ni->ni_bssid[0], ni->ni_bssid[1], ni->ni_bssid[2],
+                 ni->ni_bssid[3], ni->ni_bssid[4], ni->ni_bssid[5]);
+        hwProp("MtkBssWtbl", dg);
+        return rv != 0 ? rv : (st == 0 ? 0 : EIO);
+    }
     memset(buf, 0, sizeof(buf));
     {
     size_t wstart = off;
@@ -8717,6 +11936,56 @@ mcuStaKeyUpdate(struct ieee80211com *ic, struct ieee80211_key *k, bool add)
         return EINVAL;
     if (k->k_cipher != IEEE80211_CIPHER_CCMP)
         return EINVAL;
+    if (fHwType == MWX_HW_MT7925) {
+        uint8_t kb[160];
+        struct Mwx7925TlvBuf lb;
+        struct Mwx7925StaKeyArgs ka;
+        uint8_t bssid[6];
+        uint16_t wcid;
+        uint8_t muar;
+        uint32_t st = 0, koff;
+        int rv;
+
+        group = (k->k_flags & IEEE80211_KEY_GROUP) != 0;
+        wcid = group ? (uint16_t)MWX_WTBL_RESERVED : (uint16_t)fTxWcid;
+        muar = group ? 0x0e : 0x00;
+        memset(bssid, 0, 6);
+        if (ic->ic_bss != NULL)
+            mwx7925McuCopy(bssid, ic->ic_bss->ni_bssid, 6);
+        memset(kb, 0, sizeof(kb));
+        mwx7925TlvBufInit(&lb, kb + MWX7925_STA_REQ_HDR_SIZE,
+                          sizeof(kb) - MWX7925_STA_REQ_HDR_SIZE);
+        memset(&ka, 0, sizeof(ka));
+        ka.add = add ? 1u : 0u;
+        ka.txKey = group ? 0u : 1u;
+        ka.keyType = group ? 0u : 1u;
+        ka.isAuthenticator = 0;
+        mwx7925McuCopy(ka.peerAddr, bssid, 6);
+        ka.bssIdx = 0;
+        ka.cipherId = (uint8_t)MWX7925_CIPHER_AES_CCMP;
+        ka.keyId = k->k_id;
+        ka.keyLen = (uint8_t)(k->k_len > 32 ? 32 : k->k_len);
+        ka.wlanIdx = (uint8_t)wcid;
+        ka.mgmtProt = 1;
+        if (add)
+            mwx7925McuCopy(ka.key, k->k_key, ka.keyLen);
+        if (mwx7925StaAddKeyV3(&lb, &ka) == NULL)
+            return ENOSPC;
+        koff = MWX7925_STA_REQ_HDR_SIZE + lb.used;
+        mwx7925StaFillReqHdr(kb, 0, muar, wcid, lb.count);
+        rv = mcuSendWaitStatus(MWX7925_MCU_UNI_CMD_STA_REC_UPDATE, kb, koff, &st);
+        noteEvent("KEY add kid=%u grp=%u wcid=%u rv=%d st=0x%x",
+                  (unsigned)k->k_id, group ? 1u : 0u, (unsigned)wcid,
+                  rv, (unsigned)st);
+        snprintf(dg, sizeof(dg),
+                 "%s op=%s kid=%u grp=%u wcid=%u status=0x%x rv=%d seq=%u",
+                 (rv == 0 && st == 0) ? "ok" : "unavailable",
+                 add ? "add" : "del", (unsigned)k->k_id, group ? 1u : 0u,
+                 (unsigned)wcid, (unsigned)st, rv, (unsigned)fMcuLastSeq);
+        hwProp("MtkKey", dg);
+        hwProp(group ? "MtkKeyGroup" : "MtkKeyPair", dg);
+        return rv != 0 ? rv : (st == 0 ? 0 : EIO);
+    }
     group = (k->k_flags & IEEE80211_KEY_GROUP) != 0;
     wcid = group ? (uint8_t)MWX_WTBL_RESERVED : fTxWcid;
     /* Linux mt7921_set_key passes wcid to mt76_connac_mcu_alloc_sta_req(),
@@ -8813,7 +12082,8 @@ handleSetKey(struct ieee80211com *ic, struct ieee80211_node *ni,
             if (fKeyPairValid && fKeyGroupValid) {
                 (void)mcuSetDeepSleep(0);
                 (void)mcuSetPsProfile(0);
-                fPsReassert = true;
+                if (fHwType != MWX_HW_MT7925)
+                    fPsReassert = true;
             }
         }
         snprintf(dg, sizeof(dg),
@@ -8844,7 +12114,8 @@ handleSetKey(struct ieee80211com *ic, struct ieee80211_node *ni,
         if (fKeyPairValid && fKeyGroupValid) {
             (void)mcuSetDeepSleep(0);
             (void)mcuSetPsProfile(0);
-            fPsReassert = true;
+            if (fHwType != MWX_HW_MT7925)
+                fPsReassert = true;
         }
     }
     return rv;
@@ -9028,6 +12299,37 @@ mcuRxBaUpdate(uint8_t tid, bool enable, uint16_t ssn, uint16_t winsize,
         return EINVAL;
     if (winsize == 0 || winsize > IEEE80211_BA_MAX_WINSZ)
         winsize = IEEE80211_BA_MAX_WINSZ;
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-3d: Connac3 MT7925 BA recipient update = single STA_REC_BA TLV
+         * (WTLWireless staBa() / mt7925-macos baStaCmd: no WTBL_BA needed). */
+        uint8_t bb[8 + 16];
+        struct Mwx7925TlvBuf lb;
+        struct Mwx7925StaBaArgs ba;
+        uint32_t st = 0;
+        int rv;
+
+        memset(bb, 0, sizeof(bb));
+        mwx7925TlvBufInit(&lb, bb + 8, sizeof(bb) - 8);
+        memset(&ba, 0, sizeof(ba));
+        ba.tid = tid;
+        ba.baType = MWX7925_BA_TYPE_RECIPIENT;
+        ba.amsdu = (enable && amsdu) ? 1u : 0u;
+        ba.baEn = enable ? (uint8_t)(1u << tid) : 0u;
+        ba.ssn = enable ? ssn : 0u;
+        ba.winsize = enable ? winsize : 0u;
+        if (mwx7925StaAddBaUni(&lb, &ba) == NULL)
+            return ENOSPC;
+        mwx7925StaFillReqHdr(bb, 0, 0, fTxWcid, lb.count);
+        rv = mcuSendWaitStatus(MWX7925_MCU_UNI_CMD_STA_REC_UPDATE, bb,
+                               8 + lb.used, &st);
+        fBaLastRv = rv != 0 ? rv : (st != 0 ? -1 : 0);
+        fBaLastSt = st;
+        fBaLastTid = tid;
+        fBaLastSsn = ssn;
+        fBaLastWin = winsize;
+        (void)peer;
+        return rv != 0 ? rv : (st != 0 ? EIO : 0);
+    }
     /* 1) STA_REC_UPDATE with STA_REC_WTBL/WTBL_BA (WTBL_SET) */
     memset(buf, 0, sizeof(buf));
     off = sizeof(struct mtk_sta_req_hdr);
@@ -9114,6 +12416,35 @@ mcuTxBaUpdate(uint8_t tid, bool enable, uint16_t ssn, uint16_t winsize)
         return EINVAL;
     if (winsize == 0 || winsize > IEEE80211_BA_MAX_WINSZ)
         winsize = IEEE80211_BA_MAX_WINSZ;
+    if (fHwType == MWX_HW_MT7925) {
+        /* P10-3d: Connac3 MT7925 BA originator update (STA_REC_BA only). */
+        uint8_t bb[8 + 16];
+        struct Mwx7925TlvBuf lb;
+        struct Mwx7925StaBaArgs ba;
+        uint32_t st = 0;
+        int rv;
+
+        memset(bb, 0, sizeof(bb));
+        mwx7925TlvBufInit(&lb, bb + 8, sizeof(bb) - 8);
+        memset(&ba, 0, sizeof(ba));
+        ba.tid = tid;
+        ba.baType = MWX7925_BA_TYPE_ORIGINATOR;
+        ba.amsdu = 0;
+        ba.baEn = enable ? (uint8_t)(1u << tid) : 0u;
+        ba.ssn = enable ? ssn : 0u;
+        ba.winsize = enable ? winsize : 0u;
+        if (mwx7925StaAddBaUni(&lb, &ba) == NULL)
+            return ENOSPC;
+        mwx7925StaFillReqHdr(bb, 0, 0, fTxWcid, lb.count);
+        rv = mcuSendWaitStatus(MWX7925_MCU_UNI_CMD_STA_REC_UPDATE, bb,
+                               8 + lb.used, &st);
+        fTxBaLastRv = rv != 0 ? rv : (st != 0 ? -1 : 0);
+        fTxBaLastSt = st;
+        fTxBaLastTid = tid;
+        fTxBaLastSsn = ssn;
+        fTxBaLastWin = winsize;
+        return rv != 0 ? rv : (st != 0 ? EIO : 0);
+    }
     /* 1) STA_REC_UPDATE with STA_REC_WTBL/WTBL_BA (WTBL_SET) */
     memset(buf, 0, sizeof(buf));
     off = sizeof(struct mtk_sta_req_hdr);
@@ -9355,8 +12686,10 @@ assocSetup(struct ieee80211com *ic)
 
     if (ic == NULL || ic->ic_bss == NULL || ic->ic_bss->ni_chan == NULL)
         return EINVAL;
-    if (fMcuCoredump > 0) {
-        hwProp("MtkAssocSetup", "unavailable:fw-coredump");
+    if (fMcuCoredump > 0 || fCrashPending || fInReinit) {
+        hwProp("MtkAssocSetup", fCrashPending ? "unavailable:recover-pending" :
+              (fMcuCoredump > 0 ? "unavailable:fw-coredump" :
+               "unavailable:reinit"));
         return EIO;
     }
     if (ic->ic_des_esslen == 0 || ic->ic_des_esslen > IEEE80211_NWID_LEN) {
@@ -9387,18 +12720,25 @@ assocSetup(struct ieee80211com *ic)
     }
     rv = mcuSetChannel(ic, ni);
     if (rv == 0) {
-        (void)mcuSetDeepSleep(0);
-        (void)mcuSetPsProfile(0);
+        if (fHwType != MWX_HW_MT7925) {
+            (void)mcuSetDeepSleep(0);
+            (void)mcuSetPsProfile(0);
+        }
         (void)mcuUpdateBss(ic, ni);
-        (void)mcuUniBssPs(0);
+        if (fHwType != MWX_HW_MT7925)
+            (void)mcuUniBssPs(0);
         /* P5: do not send UNI_BSS_INFO_BCNFT here.  Linux sends it only
          * when firmware beacon filtering/runtime PM is enabled; with our
          * always-awake station policy it is unnecessary (OpenBSD keeps it
          * under NOTYET as well). */
-        (void)mcuSetRtsThresh(0x92b, 0);
-        (void)wtblUpdate(fTxWcid);
+        if (fHwType == MWX_HW_MT7925)
+            (void)mcuSetRtsThreshold(0x92bU, 2U);
+        else
+            (void)mcuSetRtsThresh(0x92b, 0);
+        if (fHwType != MWX_HW_MT7925)
+            (void)wtblUpdate(fTxWcid);
         rv = mcuStaUpdate(ic, ni, true, true);
-        if (rv == 0)
+        if (rv == 0 && fHwType != MWX_HW_MT7925)
             macApplyRtsThresh("assoc");
     }
     fInjectRx = oldInject;
@@ -9518,9 +12858,11 @@ scanStartAsync(struct ieee80211com *ic)
 
     if (ic == NULL)
         return;
-    if (fMcuCoredump > 0) {
+    if (fMcuCoredump > 0 || fCrashPending || fInReinit) {
         fScanActive = false;
-        hwProp("MtkHwScan", "unavailable:fw-coredump");
+        hwProp("MtkHwScan", fCrashPending ? "unavailable:recover-pending" :
+              (fMcuCoredump > 0 ? "unavailable:fw-coredump" :
+               "unavailable:reinit"));
         return;
     }
     if (fBgScanActive) {
@@ -9686,6 +13028,13 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
         fNsDeferred++;
         return 0;
     }
+    if (fHwType == MWX_HW_MT7925 && fMt7925BringupOnly) {
+        /* P10-3d: MT7925 bring-up/scan-only must never run Connac2 RFCR
+         * register writes, deep-sleep/PS commands, TX/RX BA, or peer
+         * teardown from net80211 state transitions.  Pass straight through
+         * to net80211 until the MT7925 join/data path is enabled. */
+        return orig != NULL ? orig(ic, nstate, arg) : 0;
+    }
     fInNewState = true;
     ostate = ic->ic_state;
     {
@@ -9711,6 +13060,16 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
         fNsPort[fNsHistIdx & 7] = pf;
     }
     fNsHistIdx++;
+    /* Leaving RUN/AUTH/ASSOC down to SCAN/INIT: drop the firmware BSS
+     * association and peer STA record (Arxusion AirportMtkWlan
+     * mwx_newstate leave path).  A RUN->AUTH transition here is the
+     * AP-DEAUTH teardown path; WCLleaveNetwork() still sends DISASSOC in
+     * that state, so wait until SCAN/INIT to remove the firmware peer.
+     * Without this the next AUTH reused wcid 1 on a stale peer record and
+     * repeated AP-stale cycles could wedge/coredump the firmware. */
+    if (fStaAdded && ostate >= IEEE80211_S_AUTH && ic->ic_bss != NULL &&
+        (nstate == IEEE80211_S_INIT || nstate == IEEE80211_S_SCAN))
+        teardownPeer(ic, nstate == IEEE80211_S_INIT ? "init" : "scan");
     switch (nstate) {
     case IEEE80211_S_INIT:
         fNsInit++;
@@ -9731,6 +13090,33 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
             rv = orig != NULL ? orig(ic, nstate, arg) : 0;
             break;
         }
+#ifdef AIRPORT_WCL
+        /* After an AP-initiated DEAUTH, leaveWCLNetwork() enters SCAN without
+         * any WCL request yet; starting a full discovery scan here only
+         * overlaps/churns with airportd's imminent fast-scan join (observed
+         * 2-13s of NS 1>1 scan passes after the 3.1s AP deauth).  Wait for
+         * the actual WCL join/scan request (which sets the flags and calls
+         * newstate again) instead of scanning preemptively. */
+        {
+            uint64_t nowS = mach_absolute_time();
+            bool recentDeauth = fLastDeauthTick != 0 &&
+                nowS - fLastDeauthTick < 10000000000ULL;
+            if (recentDeauth && !ic->ic_wcl_join_requested &&
+                !ic->ic_wcl_scan_requested) {
+                fScanPending = false;
+                fScanRestartReq = false;
+                /* Complete the transition to SCAN locally (no hw scan yet;
+                 * WCL's next scan/join request will start it).  Breaking
+                 * without updating ic_state left it in S_AUTH, so
+                 * beginWCLScan() rejected every airportd scan request as
+                 * busy (scanErr) and auto-join stalled ~56s until a late
+                 * WCLjoin. */
+                ic->ic_state = IEEE80211_S_SCAN;
+                noteEvent("SCAN skip post-deauth");
+                break;
+            }
+        }
+#endif
         /* Defer hw scan to pollRx (single-threaded owner of MCU/RX rings) */
         if (!fScanActive)
             fScanPending = true;
@@ -9748,22 +13134,37 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
         }
         /* Firmware/hw scan resets RFCR to 0x000ce71a (DROP_OTHER_UC/TIM set).
          * Re-apply the init relax mask before AUTH so auth/assoc responses to
-         * the current (private) MAC are not filtered out by RX address drop. */
-        regRmw(MT_WF_RFCR(0), 0, mtkRfcrRelaxMask());
-        regRmw(MT_WF_RFCR(1), 0, mtkRfcrRelaxMask());
-        if (ostate != IEEE80211_S_AUTH) {
+         * the current (private) MAC are not filtered out by RX address drop.
+         * MT7925 uses the Connac3 band map / BSS_INFO RX filter, not RFCR. */
+        if (fHwType != MWX_HW_MT7925) {
+            regRmw(MT_WF_RFCR(0), 0, mtkRfcrRelaxMask());
+            regRmw(MT_WF_RFCR(1), 0, mtkRfcrRelaxMask());
+        }
+        /* Only a real join from SCAN runs assocSetup + the pre-auth leave
+         * DEAUTH.  RUN->AUTH (AP DEAUTH teardown) must NOT re-run assocSetup
+         * or send another DEAUTH; WCLleaveNetwork() sends the DISASSOC leave
+         * and the SCAN/INIT transition tears down the firmware peer. */
+        if (ostate == IEEE80211_S_SCAN && !fCrashPending) {
             mtkPreAssocChannelWidth(ic, ic->ic_bss);
             int asrv = assocSetup(ic);
             if (asrv != 0) {
-                /* Transient MCU command failure (e.g. right after a scan
-                 * cancel/restart): never leave the state machine parked in
-                 * SCAN with WCL joinPending forever.  Schedule a full scan
-                 * retry instead; the WCL join stays pending. */
                 noteEvent("AUTH setup-fail rv=%d", asrv);
                 fScanFastPending = false;
                 fScanRestartReq = false;
                 fScanTargetOnly = false;
                 fScanFastDone = false;
+                if (asrv == ETIMEDOUT || fMcuCoredump > 0 || fCrashPending) {
+                    /* MCU timeout / coredump: pollRx crash recovery will
+                     * reset WFSYS + reload firmware and restart WCL reset. */
+                    if (!fCrashPending) {
+                        fCrashPending = true;
+                        fCrashReason = fMcuCoredump > 0 ? 1 : 3;
+                    }
+                    break;
+                }
+                /* Transient MCU command failure (e.g. right after a scan
+                 * cancel/restart): schedule a full scan retry instead; the
+                 * WCL join stays pending. */
                 fScanPending = true;
                 break;
             }
@@ -9781,21 +13182,28 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
                  ic->ic_bss->ni_macaddr[4] | ic->ic_bss->ni_macaddr[5]) != 0 &&
                 !IEEE80211_IS_MULTICAST(ic->ic_bss->ni_macaddr)) {
                 uint8_t bss[6];
+                uint32_t txs0 = fTxsCount, mgmt0 = fTxMgmt;
+                uint32_t fail0 = fTxFail, err0 = fTxsErr;
                 memcpy(bss, ic->ic_bss->ni_bssid, 6);
                 (void)(*ic->ic_send_mgmt)(ic, ic->ic_bss,
                                           IEEE80211_FC0_SUBTYPE_DEAUTH,
                                           IEEE80211_REASON_AUTH_LEAVE, 0);
-                noteEvent("AUTH leave bss=%02x%02x%02x%02x%02x%02x",
-                          bss[0], bss[1], bss[2], bss[3], bss[4], bss[5]);
                 IOSleep(30);
+                noteEvent("AUTH leave bss=%02x%02x%02x%02x%02x%02x mgmt+%u fail+%u err+%u txs+%u/%u",
+                          bss[0], bss[1], bss[2], bss[3], bss[4], bss[5],
+                          (unsigned)(fTxMgmt - mgmt0), (unsigned)(fTxFail - fail0),
+                          (unsigned)(fTxsErr - err0), (unsigned)(fTxsCount - txs0),
+                          (unsigned)(fTxMgmt - mgmt0));
             }
         }
         rv = orig != NULL ? orig(ic, nstate, arg) : 0;
         break;
     case IEEE80211_S_ASSOC:
         fNsAssoc++;
-        regRmw(MT_WF_RFCR(0), 0, mtkRfcrRelaxMask());
-        regRmw(MT_WF_RFCR(1), 0, mtkRfcrRelaxMask());
+        if (fHwType != MWX_HW_MT7925) {
+            regRmw(MT_WF_RFCR(0), 0, mtkRfcrRelaxMask());
+            regRmw(MT_WF_RFCR(1), 0, mtkRfcrRelaxMask());
+        }
         rv = orig != NULL ? orig(ic, nstate, arg) : 0;
         break;
     case IEEE80211_S_RUN:
@@ -9805,7 +13213,7 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
          * DEV_INFO now carries the private WCL MAC (MtkMacReprog), so own
          * unicast still passes while other clients' unicast is dropped by the
          * MAC instead of flooding the RX ring + host pre-filter. */
-        {
+        if (fHwType != MWX_HW_MT7925) {
             const uint32_t setBits = 0x00040000U;
             const uint32_t mask = setBits | mtkRfcrRelaxMask();
             regRmw(MT_WF_RFCR(0), setBits, mask);
@@ -9815,6 +13223,13 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
         fReconnecting = false;
         fRunTick = mach_absolute_time();
         fRunEapolBase = fRxEapol;
+        fRunBaseData = fRunDataRx;
+        fRunBaseBeacon = fRunBeaconRx;
+        fRunBaseProt = fRunProtRx;
+        fRunBaseMgmtOther = fRunMgmtOther;
+        fRunBaseCtl = fRunCtlRx;
+        fRunBaseNotMe = fRxDropNotMe;
+        fRunBaseObss = fRxDropOtherBss;
         fEarlyRetryDone = false;
         fScanFastPending = false;
         fScanRestartReq = false;
@@ -9840,8 +13255,10 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
              * connected, which leaves ~100 ms wake latency on RX. */
             bool oldInject = fInjectRx;
             fInjectRx = false;
-            (void)mcuSetDeepSleep(0);
-            (void)mcuSetPsProfile(0);
+            if (fHwType != MWX_HW_MT7925) {
+                (void)mcuSetDeepSleep(0);
+                (void)mcuSetPsProfile(0);
+            }
             /* net80211 runs ieee80211_ht_negotiate() when the AssocResp
              * arrives (ieee80211_recv_assoc_resp), i.e. AFTER assocSetup()
              * already sent CHANNEL_SWITCH/RLM.  Since assocSetup now
@@ -9862,11 +13279,15 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
                 /* Linux BSS_CHANGED_ASSOC: create BSS WTBL entry (wcid 19)
                  * so group keys on wcid 19 can decrypt multicast/broadcast. */
                 (void)mcuStaBssUpdate(ic, ic->ic_bss);
-                macApplyRtsThresh("run");
+                if (fHwType == MWX_HW_MT7925)
+                    (void)mcuSetRtsThreshold(0x92bU, 2U);
+                else
+                    macApplyRtsThresh("run");
                 mtk_update_reported_txmcs(ic, ic->ic_bss);
             }
             fInjectRx = oldInject;
-            fPsReassert = true;
+            if (fHwType != MWX_HW_MT7925)
+                fPsReassert = true;
             noteEvent("RUNcfg %ums",
                       (unsigned)((mach_absolute_time() - cfgStart) / 1000000ULL));
         }
@@ -9903,6 +13324,48 @@ extern uint32_t gMtkBaReqBufsz, gMtkBaReqAmsdu, gMtkBaReqN, gMtkBaReqSsn;
 
 void MtkMwx::
 reportRxTxProps()
+{
+    if (fIc == NULL)
+        return;
+#ifdef MTK_DIAG
+    reportRxTxPropsDiag();
+#else
+    {
+        bool pv = fIc->ic_state == IEEE80211_S_RUN && fIc->ic_bss != NULL &&
+                  fIc->ic_bss->ni_port_valid;
+        if (pv)
+            fFastScanStreak = 0;
+        fLastPortValid = pv;
+        if ((uint32_t)fIc->ic_state != fLastStaState) {
+            fLastStaState = (uint32_t)fIc->ic_state;
+            hwProp("MtkStaState", ieee80211_state_name[fIc->ic_state]);
+        }
+        {
+            uint32_t sig = (fKeyPairValid ? 1u : 0u) |
+                           (fKeyGroupValid ? 2u : 0u) |
+                           ((fIc->ic_bss != NULL &&
+                             fIc->ic_bss->ni_port_valid) ? 4u : 0u) |
+                           ((fRxErrors != 0) ? 8u : 0u);
+            if (sig != fRelWpaSig) {
+                fRelWpaSig = sig;
+                char wd[80];
+                snprintf(wd, sizeof(wd),
+                         "pair=%u group=%u port=%u rx_err=%u",
+                         fKeyPairValid ? 1u : 0u,
+                         fKeyGroupValid ? 1u : 0u,
+                         (fIc->ic_bss != NULL &&
+                          fIc->ic_bss->ni_port_valid) ? 1u : 0u,
+                         (unsigned)fRxErrors);
+                hwProp("MtkWpa", wd);
+            }
+        }
+    }
+#endif
+}
+
+#ifdef MTK_DIAG
+void MtkMwx::
+reportRxTxPropsDiag()
 {
     char dg[240];
 
@@ -9966,11 +13429,13 @@ reportRxTxProps()
         hwProp("MtkCountry", ccg);
     }
     snprintf(dg, sizeof(dg),
-             "%u beacon=%u probe=%u auth=%u assoc=%u data=%u other=%u injected=%u fail=%u action=%u amsdu=%u ampdu=%u",
+             "%u beacon=%u probe=%u auth=%u assoc=%u data=%u other=%u injected=%u fail=%u action=%u amsdu=%u ampdu=%u hdrtrans=%u/%u ctlbar=%u",
              (unsigned)fRxFrames, (unsigned)fRxBeacons, (unsigned)fRxProbeResp,
              (unsigned)fRxAuthResp, (unsigned)fRxAssocResp, (unsigned)fRxData,
              (unsigned)fRxOtherKinds, (unsigned)fRxInjected, (unsigned)fRxInjectFail,
-             (unsigned)fRxAction, (unsigned)fRxAmsdu, (unsigned)fRxAmpdu);
+             (unsigned)fRxAction, (unsigned)fRxAmsdu, (unsigned)fRxAmpdu,
+             (unsigned)fRxHdrTrans, (unsigned)fRxHdrTransDrop,
+             (unsigned)fRxCtlBar);
     hwProp("MtkRxFrames", dg);
     {
         char ah[160];
@@ -10911,6 +14376,7 @@ reportRxTxProps()
         fEvtPubIdx = idx;
     }
 }
+#endif /* MTK_DIAG */
 
 /* Polled stand-in for mwx_intr(): acknowledge pending WFDMA status bits and
  * MCU_CMD notifications even though HOST_INT_ENA is masked (no ISR). */
@@ -10922,14 +14388,340 @@ pollIrqAck()
     if (sta != 0 && sta != 0xffffffffU) {
         fLastHostIntSta = sta;
         regWrite(MT_WFDMA0_HOST_INT_STA, sta);
-        if (sta & MT_INT_MCU_CMD) {
+        uint32_t mcuIrqBit = (fHwType == MWX_HW_MT7925) ?
+            MWX7925_INT_MCU_CMD : MT_INT_MCU_CMD;
+        if (sta & mcuIrqBit) {
             uint32_t cmd = regRead(MT_MCU_CMD);
             if (cmd != 0 && cmd != 0xffffffffU) {
+                if ((cmd & (MT_MCU_CMD_STOP_DMA |
+                            MT_MCU_CMD_STOP_DMA_FW_RELOAD)) &&
+                    !fCrashPending && fFwLoaded && fDmaInited &&
+                    !fInReinit && !fSuspended) {
+                    fCrashPending = true;
+                    fCrashReason = 2;
+                    noteEvent("FW SER mcmd=%08x st=%u", cmd,
+                              fIc ? (unsigned)fIc->ic_state : 9u);
+                }
                 fLastMcuCmd = cmd;
                 regWrite(MT_MCU_CMD, cmd);
             }
         }
     }
+}
+
+/*
+ * P10-4c: MT7925 top-level RX/scan/join poll.  Drains the Connac3 MCU ring
+ * (mcuPollRx) and RX data ring (mwx7925PollRxScan -> mwx7925HandleRxPacket),
+ * then runs the WCL scan state machine (fScanPending -> scanStartAsync ->
+ * mcuHwScanChans -> mwx7925ScanStartEx; scan-done -> ieee80211_end_scan),
+ * bgscan, join watchdog, stuck-port recovery and deferred net80211 state
+ * transitions.  No Connac2 registers/commands are touched on this path.
+ */
+int MtkMwx::
+pollRxMt7925()
+{
+    int work = 0;
+    char dg[180];
+
+    if (fHwType != MWX_HW_MT7925 || !fFwLoaded || !fDmaInited ||
+        fIc == NULL)
+        return 0;
+    fPollTicks++;
+    if (fCrashPending) {
+        /* P10-4e: mirror the Connac2 recovery scheduling (thread_call runs
+         * serviceCrashRecovery -> hwReinitFull MT7925 branch -> WCL reset). */
+        uint64_t now = mach_absolute_time();
+        if (fLastRecoverTick == 0 ||
+            now - fLastRecoverTick >= 3000000000ULL) {
+            if (fRecoverCall == NULL)
+                fRecoverCall = thread_call_allocate(mtkRecoverThread,
+                                                    (thread_call_param_t)this);
+            if (fRecoverCall != NULL) {
+                fRecoverScheduled = true;
+                fLastRecoverTick = now;
+                thread_call_enter(fRecoverCall);
+            }
+        }
+        return 0;
+    }
+    work += mcuPollRx();
+    work += mwx7925PollRxScan();
+    pollIrqAck();
+    if (fMt7925AmsduActive && fMt7925AmsduTick != 0 &&
+        mach_absolute_time() - fMt7925AmsduTick > 10000000ULL)
+        mwx7925FlushTransAmsdu();
+    if (fInReinit)
+        return 0;
+    if (fScanRestartReq && fScanActive) {
+        fScanRestartReq = false;
+        if (fMcuCoredump == 0)
+            (void)mcuHwScanCancel();
+        fScanActive = false;
+        fScanPolls = 0;
+        fScanStartTick = 0;
+        fScanDoneCount = 0;
+        fScanDoneEid = 0;
+        fScanPending = true;
+    }
+    if (fScanActive) {
+        fScanPolls++;
+        if (fScanDoneCount > 0 ||
+            (fScanStartTick != 0 &&
+             mach_absolute_time() - fScanStartTick > 6000000000ULL)) {
+            int done = fScanDoneCount > 0;
+            bool fast = fScanTargetOnly;
+            fScanActive = false;
+            fScanTargetOnly = false;
+            fScanFastDone = fast;
+            fScanIdleTick = mach_absolute_time();
+            fMt7925ScanActive = false;
+            if (fMcuCoredump == 0)
+                (void)mcuHwScanCancel();
+            if (done)
+                fScanAsyncDone++;
+            else
+                fScanAsyncTimeout++;
+            snprintf(dg, sizeof(dg),
+                     "mt7925 runs=%u done=%u timeout=%u iters=%u inj=%u fail=%u fast=%d",
+                     (unsigned)fScanAsyncRuns, (unsigned)fScanAsyncDone,
+                     (unsigned)fScanAsyncTimeout, (unsigned)fScanPolls,
+                     (unsigned)fRxInjected, (unsigned)fRxInjectFail,
+                     fast ? 1 : 0);
+            hwProp("MtkScanAsync", dg);
+            hwProp("MtkScanDone", done ? "ok (async mt7925)" :
+                                    "unavailable:timeout");
+            reportRxTxProps();
+            if (fIc->ic_state == IEEE80211_S_SCAN && fMcuCoredump == 0)
+                ieee80211_end_scan(&fIc->ic_if);
+        }
+    } else if (fScanPending) {
+        fScanPending = false;
+        scanStartAsync(fIc);
+    }
+#ifdef AIRPORT_WCL
+    if (fIc->ic_state == IEEE80211_S_SCAN &&
+        fIc->ic_des_esslen > 0 && fIc->ic_wcl_join_requested &&
+        !fScanActive && !fScanPending && !fPendingNsValid && !fInNewState &&
+        fMcuCoredump == 0 && fScanIdleTick != 0 &&
+        mach_absolute_time() - fScanIdleTick > 10000000000ULL) {
+        fScanIdleTick = mach_absolute_time();
+        fScanWatchdogCount++;
+        fScanFastPending = false;
+        fScanRestartReq = false;
+        fScanTargetOnly = false;
+        fScanFastDone = false;
+        noteEvent("SCAN wd #%u", (unsigned)fScanWatchdogCount);
+        fScanPending = true;
+    }
+#endif
+    if (fBgScanReq) {
+        fBgScanReq = 0;
+        if (fIc->ic_state == IEEE80211_S_RUN &&
+            !fScanActive && !fBgScanActive) {
+            bool roam = ((fIc->ic_flags & IEEE80211_F_BGSCAN) != 0 &&
+                         (fIc->ic_flags & IEEE80211_F_DISABLE_BG_AUTO_CONNECT) == 0);
+            bool use_subset = (!roam && fBgScanNchan > 0);
+            uint16_t dwell = 60;
+#ifdef AIRPORT_WCL
+            if (fIc->ic_wcl_scan_requested &&
+                fIc->ic_wcl_scan_away_time_ms > 0 &&
+                fIc->ic_wcl_scan_away_time_ms < dwell) {
+                dwell = (uint16_t)(fIc->ic_wcl_scan_away_time_ms < 44 ?
+                                   44 : fIc->ic_wcl_scan_away_time_ms);
+            }
+#endif
+            int rs = use_subset ?
+                mcuHwScanChans(fIc, fBgScanCh, fBgScanBand, fBgScanNchan, dwell) :
+                mcuHwScanChans(fIc, NULL, NULL, 0, dwell);
+            if (rs == 0) {
+                char bgs[144];
+                fBgScanActive = 1;
+                fBgScanRoam = roam ? 1 : 0;
+                fBgScanTick = mach_absolute_time();
+                fScanDoneCount = 0;
+                fScanDoneEid = 0;
+                fBgScanRuns++;
+                snprintf(bgs, sizeof(bgs),
+                         "mt7925 runs=%u done=%u to=%u skip=%u roam=%d chan=%d dwell=%u",
+                         (unsigned)fBgScanRuns, (unsigned)fBgScanDone,
+                         (unsigned)fBgScanTimeout, (unsigned)fBgScanSkips,
+                         fBgScanRoam,
+                         use_subset ? fBgScanNchan : 0,
+                         (unsigned)dwell);
+                hwProp("MtkBgScan", bgs);
+            } else {
+                fIc->ic_flags &= ~(IEEE80211_F_BGSCAN |
+                                   IEEE80211_F_DISABLE_BG_AUTO_CONNECT);
+            }
+        } else if (fIc->ic_flags & IEEE80211_F_BGSCAN) {
+            fIc->ic_flags &= ~(IEEE80211_F_BGSCAN |
+                               IEEE80211_F_DISABLE_BG_AUTO_CONNECT);
+        }
+    }
+    if (fBgScanActive && !fScanActive) {
+        bool bdone = fScanDoneCount > 0;
+        bool bto = !bdone && fBgScanTick != 0 &&
+                   mach_absolute_time() - fBgScanTick > 8000000000ULL;
+        if (bdone || bto) {
+            if (bdone)
+                fBgScanDone++;
+            else
+                fBgScanTimeout++;
+            if (!bdone && fMcuCoredump == 0)
+                (void)mcuHwScanCancel();
+            {
+                char bgs[128];
+                snprintf(bgs, sizeof(bgs),
+                         "mt7925 end done=%d runs=%u ok=%u to=%u skip=%u roam=%d state=%s",
+                         bdone ? 1 : 0, (unsigned)fBgScanRuns,
+                         (unsigned)fBgScanDone, (unsigned)fBgScanTimeout,
+                         (unsigned)fBgScanSkips, fBgScanRoam,
+                         ieee80211_state_name[fIc->ic_state]);
+                hwProp("MtkBgScan", bgs);
+            }
+            if (fIc->ic_state == IEEE80211_S_RUN &&
+                (fIc->ic_flags & IEEE80211_F_BGSCAN))
+                ieee80211_end_scan(&fIc->ic_if);
+            else if (fIc->ic_flags & IEEE80211_F_BGSCAN)
+                fIc->ic_flags &= ~IEEE80211_F_BGSCAN;
+            fBgScanActive = 0;
+            fBgScanEndTick = mach_absolute_time();
+            fMt7925ScanActive = false;
+            reportRxTxProps();
+        }
+    }
+    if (fIc->ic_state == IEEE80211_S_RUN && fIc->ic_bss != NULL &&
+        fIc->ic_bss->ni_port_valid) {
+        fStuckDirectTried = false;
+        fEarlyRetryCount = 0;
+        fPmWakeSession = false;
+        fEverConnected = true;
+    }
+    if (fIc->ic_state == IEEE80211_S_RUN && fIc->ic_bss != NULL &&
+        !fIc->ic_bss->ni_port_valid &&
+        (fIc->ic_flags & IEEE80211_F_RSNON) &&
+        !fScanActive && !fScanPending && !fPendingNsValid && !fInNewState &&
+        fRunTick != 0 && fMcuCoredump == 0) {
+        uint64_t snw = mach_absolute_time();
+        if (snw - fRunTick > 5000000000ULL &&
+            (fStuckTick == 0 || snw - fStuckTick > 5000000000ULL)) {
+            fStuckTick = snw;
+            noteEvent("STUCK #%u direct=%u state=%u",
+                      (unsigned)(fStuckReconnects + 1),
+                      fStuckDirectTried ? 1u : 0u,
+                      (unsigned)fIc->ic_state);
+            fStuckReconnects++;
+            fReconnecting = true;
+            fAuthTestDone = false;
+            fAuthTestTries = 0;
+            fAuthRetryTick = 0;
+            if (!fStuckDirectTried) {
+                fStuckDirectTried = true;
+                ieee80211_new_state(fIc, IEEE80211_S_AUTH,
+                                    IEEE80211_FC0_SUBTYPE_DEAUTH);
+            } else {
+                fStuckDirectTried = false;
+                ieee80211_new_state(fIc, IEEE80211_S_SCAN, -1);
+            }
+        }
+    }
+    /* P10-4d: TX BA originator auto-setup + queued add/stop requests
+     * (same flow as the Connac2 poll path; mcuTxBaUpdate has an MT7925
+     * STA_REC_BA branch). */
+    if (fTxBaEnable && fIc != NULL && fIc->ic_state == IEEE80211_S_RUN &&
+        fIc->ic_bss != NULL && fIc->ic_bss->ni_port_valid &&
+        (fIc->ic_caps & IEEE80211_C_TX_AMPDU) &&
+        (fIc->ic_flags & IEEE80211_F_RSNON) &&
+        (fIc->ic_bss->ni_flags & IEEE80211_NODE_HT) &&
+        (fIc->ic_bss->ni_flags & IEEE80211_NODE_QOS) &&
+        (fIc->ic_bss->ni_rsnprotos & IEEE80211_PROTO_RSN) &&
+        !fInNewState && !fPendingNsValid && !fScanActive && !fScanPending &&
+        fMcuCoredump == 0) {
+        if (!fTxBaPortSeen) {
+            struct ieee80211_node *bni = fIc->ic_bss;
+            fTxBaPortSeen = 1;
+            if (bni->ni_tx_ba[EDCA_AC_BE].ba_state == IEEE80211_BA_INIT) {
+                timeout_del(&bni->ni_addba_req_to[EDCA_AC_BE]);
+                bni->ni_addba_req_intval[EDCA_AC_BE] = 0;
+                ieee80211_node_trigger_addba_req(bni, EDCA_AC_BE);
+            }
+        }
+    } else if (fIc != NULL &&
+               (fIc->ic_state != IEEE80211_S_RUN || fIc->ic_bss == NULL ||
+                !fIc->ic_bss->ni_port_valid)) {
+        fTxBaPortSeen = 0;
+    }
+    {
+        int tbt;
+        char tbg[128];
+        for (tbt = 0; tbt < 8; tbt++) {
+            if (!fTxBaStopReq[tbt])
+                continue;
+            fTxBaStopReq[tbt] = 0;
+            {
+                int rv = mcuTxBaUpdate((uint8_t)tbt, false, 0, 0);
+                fTxBaActive[tbt] = 0;
+                snprintf(tbg, sizeof(tbg),
+                         "op=stop tid=%d ssn=%u win=%u active=0 rv=%d st=0x%x",
+                         tbt, (unsigned)fTxBaLastSsn,
+                         (unsigned)fTxBaLastWin, rv,
+                         (unsigned)fTxBaLastSt);
+                hwProp("MtkTxBa", tbg);
+            }
+        }
+        for (tbt = 0; tbt < 8; tbt++) {
+            int rv;
+            if (!fTxBaActReq[tbt])
+                continue;
+            fTxBaActReq[tbt] = 0;
+            rv = mcuTxBaUpdate((uint8_t)tbt, true, fTxBaReqSsn[tbt],
+                               fTxBaReqWin[tbt]);
+            fTxBaActive[tbt] = (rv == 0) ? 1 : 0;
+            snprintf(tbg, sizeof(tbg),
+                     "op=start tid=%d ssn=%u win=%u active=%d rv=%d st=0x%x",
+                     tbt, (unsigned)fTxBaReqSsn[tbt],
+                     (unsigned)fTxBaReqWin[tbt], fTxBaActive[tbt], rv,
+                     (unsigned)fTxBaLastSt);
+            hwProp("MtkTxBa", tbg);
+        }
+    }
+    /* P10-4m/4r: apply a country change (OS setCOUNTRY_CODE or AP Country
+     * IE) once no scan/join transition is in flight.  P10-4r also allows
+     * IEEE80211_S_INIT so an OS/WCL country set before the first scan takes
+     * effect right away; otherwise wait for RUN with the port open
+     * (WTLWireless countryService ordering). */
+    if (fMt7925CountryPending && !fScanActive && !fScanPending &&
+        !fBgScanActive && !fInNewState && !fPendingNsValid &&
+        fMcuCoredump == 0 && fScanReady &&
+        (fIc->ic_state == IEEE80211_S_INIT ||
+         (fIc->ic_state == IEEE80211_S_RUN && fIc->ic_bss != NULL &&
+          fIc->ic_bss->ni_port_valid))) {
+        bool ctryInit = (fIc->ic_state == IEEE80211_S_INIT);
+        char ccSel[3];
+        const char *src = "default";
+        fMt7925CountryPending = false;
+        mwx7925CountrySelect(ccSel, &src);
+        if (memcmp(ccSel, fMt7925Country, 2) != 0) {
+            int rvD = mwx7925DomainSetup(ccSel);
+            (void)mwx7925PwrSetup();
+            memcpy(fMt7925Country, ccSel, 3);
+            fMt7925CountryChanges++;
+            snprintf(dg, sizeof(dg),
+                     "cc=%s src=%s fcc=%d dom=%d when=%s changes=%u",
+                     ccSel, src,
+                     mwx7925PwrFccCountry((const uint8_t *)ccSel) ? 1 : 0,
+                     rvD, ctryInit ? "init" : "run",
+                     (unsigned)fMt7925CountryChanges);
+            hwProp("MtkMt7925Country", dg);
+        }
+    }
+    if (fPendingNsValid && !fInNewState) {
+        int pns = fPendingNs;
+        int parg = fPendingNsArg;
+        fPendingNsValid = false;
+        handleNewState(fIc, pns, parg);
+    }
+    return work;
 }
 
 int MtkMwx::
@@ -10939,6 +14731,11 @@ pollRx()
 
     if (!fFwLoaded || !fDmaInited || fIc == NULL)
         return 0;
+    if (fInReinit)
+        return 0;
+    if (fHwType == MWX_HW_MT7925)
+        return pollRxMt7925();
+#ifdef MTK_DIAG
     {
         uint64_t now = mach_absolute_time();
         if (fLastPollTick != 0) {
@@ -10965,6 +14762,7 @@ pollRx()
         }
         fLastPollTick = now;
     }
+#endif
     fPollTicks++;
     if (fDmasdState) {
         uint64_t dn = mach_absolute_time();
@@ -11108,6 +14906,7 @@ pollRx()
         }
     }
     pollIrqAck();
+#ifdef MTK_DIAG
     {
         uint64_t pt0 = mach_absolute_time();
         int mw, rw;
@@ -11126,6 +14925,26 @@ pollRx()
         pd = pt2 - pt0;
         if (pd > fPollDurMax)
             fPollDurMax = pd;
+    }
+#else
+    work = mcuPollRx() + rxPollDataRing();
+#endif
+    if (fInReinit || fRecoverScheduled)
+        return 0;
+    if (fCrashPending) {
+        uint64_t now = mach_absolute_time();
+        if (fLastRecoverTick == 0 ||
+            now - fLastRecoverTick >= 3000000000ULL) {
+            if (fRecoverCall == NULL)
+                fRecoverCall = thread_call_allocate(mtkRecoverThread,
+                                                    (thread_call_param_t)this);
+            if (fRecoverCall != NULL) {
+                fRecoverScheduled = true;
+                fLastRecoverTick = now;
+                thread_call_enter(fRecoverCall);
+            }
+        }
+        return 0;
     }
     if (fCountryUpdated) {
         char cg[96];
@@ -11149,7 +14968,7 @@ pollRx()
                  (unsigned)fNsScan, (unsigned)fNsAuth, (unsigned)fNsAssoc,
                  (unsigned)fNsRun, (unsigned)fPollTicks);
         hwProp("MtkCrashDiag", cg);
-        XYLog("%s: firmware coredump detected: %s\n", __FUNCTION__, cg);
+        MTK_ERR("%s: firmware coredump detected: %s\n", __FUNCTION__, cg);
     }
     if (fScanRestartReq && fScanActive && fIc != NULL) {
         fScanRestartReq = false;
@@ -11341,38 +15160,14 @@ pollRx()
         !fScanActive && !fScanPending && !fPendingNsValid && !fInNewState &&
         fRunTick != 0 && fMcuCoredump == 0) {
         uint64_t snw = mach_absolute_time();
-        /* Early missing-M1 retry: the mesh AP often accepts our ASSOC but
-         * never starts EAPOL (no M1), then DEAUTHs reason 2 ~3.1s later;
-         * airportd only re-joins ~11s after that.  If no EAPOL arrived
-         * shortly after entering RUN, send DISASSOC+DEAUTH ourselves (the AP
-         * tears down the stale STA entry) and immediately re-AUTH/ASSOC on
-         * the same BSS.  Normal associations receive M1 within 0-50ms
-         * (occasionally ~1.1s), so 1.2s leaves margin before touching a
-         * healthy handshake.  Bounded to 2 early retries per join. */
-        bool noEapol = (fRxEapol == fRunEapolBase);
-        if (noEapol && !fPmWakeSession && !fEarlyRetryDone &&
-            fEarlyRetryCount < 2 &&
-            snw - fRunTick > 1200000000ULL) {
-            uint8_t ebss[6] = {};
-            memcpy(ebss, fIc->ic_bss->ni_bssid, 6);
-            fEarlyRetryDone = true;
-            fEarlyRetryCount++;
-            noteEvent("EARLY #%u b=%02x%02x%02x%02x%02x%02x",
-                      (unsigned)fEarlyRetryCount,
-                      ebss[0], ebss[1], ebss[2], ebss[3], ebss[4], ebss[5]);
-            if (fIc->ic_send_mgmt != NULL) {
-                (void)(*fIc->ic_send_mgmt)(fIc, fIc->ic_bss,
-                                           IEEE80211_FC0_SUBTYPE_DISASSOC,
-                                           IEEE80211_REASON_ASSOC_LEAVE, 0);
-                IOSleep(10);
-            }
-            fReconnecting = true;
-            fAuthTestDone = false;
-            fAuthTestTries = 0;
-            fAuthRetryTick = 0;
-            ieee80211_new_state(fIc, IEEE80211_S_AUTH,
-                                IEEE80211_FC0_SUBTYPE_DEAUTH);
-        } else if (snw - fRunTick > 5000000000ULL &&
+        /* NOTE: the former early missing-M1 retry (DISASSOC + re-AUTH at
+         * RUN+1.2s/2.4s) was removed after real boots showed it rarely
+         * cleared the AP stale state (it usually just pushed the AP's
+         * DEAUTH r=2 timer out by ~2.5s per failed cycle, adding 2.5-5s to
+         * boot).  Let the AP's own ~3.1s DEAUTH arrive and airportd re-join
+         * with the 0.27s fast-scan instead; stuck recovery below only
+         * handles the case where no AP DEAUTH ever arrives. */
+        if (snw - fRunTick > 5000000000ULL &&
             (fStuckTick == 0 || snw - fStuckTick > 5000000000ULL)) {
             fStuckTick = snw;
             noteEvent("STUCK #%u direct=%u state=%u",
@@ -12441,6 +16236,10 @@ mwxAuthTest(struct ieee80211com *ic)
 
     if (ic == NULL)
         return EINVAL;
+    if (fHwType == MWX_HW_MT7925 && fMt7925BringupOnly) {
+        hwProp("MtkAuthTest", "skipped-mt7925-bringup");
+        return EIO;
+    }
     if (fMcuCoredump > 0) {
         hwProp("MtkAuthTest", "unavailable:fw-coredump");
         return EIO;
@@ -12656,6 +16455,11 @@ mcuHwScanChans(struct ieee80211com *ic, const uint8_t *chans,
     static struct mtk_hw_scan_req req;
     struct ieee80211_channel *c;
     int nchan = 0;
+
+    if (fHwType == MWX_HW_MT7925 && fMt7925BringupOnly) {
+        hwProp("MtkHwScan", "skipped-mt7925-bringup");
+        return EIO;
+    }
 #ifdef AIRPORT_WCL
     bool wcl_scan;
     bool active = true;
@@ -12665,6 +16469,8 @@ mcuHwScanChans(struct ieee80211com *ic, const uint8_t *chans,
         return EINVAL;
     if (dwell == 0)
         dwell = 120;
+    if (fHwType == MWX_HW_MT7925)
+        return mwx7925ScanStartEx(ic, chans, bands, n, dwell);
     /* A firmware scan moves the radio off the current channel; force the
      * next mcuSetChannel() to reprogram instead of hitting the cache. */
     fCurChanValid = false;
@@ -12801,6 +16607,8 @@ setBgscanChannels(const uint8_t *chans, const uint8_t *bands, int n)
 int MtkMwx::
 mcuHwScanCancel()
 {
+    if (fHwType == MWX_HW_MT7925)
+        return mwx7925ScanCancel();
     uint8_t req[4] = { fScanSeq, 0, 0, 0 };
     return mcuSendCmd(MCU_CE_CMD_CANCEL_HW_SCAN, req, sizeof(req)) < 0 ? EIO : 0;
 }
@@ -12897,7 +16705,8 @@ rxPollDataRing()
             d[p].buf0 = (uint32_t)fRxSlots[p].paddr;
             d[p].buf1 = 0;
             d[p].info = 0;
-            d[p].ctrl = htole32(MT_DMA_CTL_SD_LEN0(MT_RX_DATA_BUF_SIZE) | MT_DMA_CTL_LAST_SEC0);
+            d[p].ctrl = htole32(mtk_rx_desc_ctrl(fHwType,
+                                                 MT_RX_DATA_BUF_SIZE));
             __sync_synchronize();
             fDmaRx.prod = (p + 1) % fDmaRx.count;
             regWrite(MT_RX_DATA_RING_BASE + MT_DMA_CPU_IDX, fDmaRx.prod);
@@ -13095,6 +16904,200 @@ static uint32_t mtk_gen_dl_mode(uint8_t feature_set)
     return ret;
 }
 
+/*
+ * P10-2s: MT7925 firmware download helper, following Linux
+ * mt792x_load_firmware()/mt76_connac2_load_patch()/load_ram() and the
+ * macOS-verified WTLWireless MtkFw.cpp sequence:
+ *   restart NIC_POWER_CTRL (no wait) -> poll FW_PWR_ON (timeout only warns)
+ *   -> PATCH_SEM_CONTROL get (IS_DL=1 skips patch, NOT_DL=2 downloads,
+ *      otherwise fail) -> patch sections via Mwx7925Fw helpers + raw
+ *      FW_SCATTER chunks -> PATCH_FINISH_REQ -> SEM_RELEASE (must be 3)
+ *   -> RAM regions (NON_DL skipped, override collected) -> FW_START_REQ
+ *   -> poll N9_RDY 1500ms -> parse trailer/version.
+ * CONNAC2 path in mwxLoadFirmware() is untouched.
+ */
+int MtkMwx::
+mwxLoadFirmwareMt7925(const uint8_t *praw, uint32_t prawlen,
+                      const uint8_t *fwraw, uint32_t fwrawlen,
+                      char *step, size_t stepSize,
+                      char *fwver, size_t fwverSize,
+                      char *fwverraw, size_t fwverrawSize,
+                      char *fwverdate, size_t fwverdateSize,
+                      uint32_t *patchRegionsOut)
+{
+    int rv = 0;
+    bool semHeld = false;
+    uint32_t nPatch = 0, nRam = 0, i;
+    struct Mwx7925FwTrailerInfo ti;
+    uint32_t override = 0, option = 0;
+
+    if (patchRegionsOut != NULL)
+        *patchRegionsOut = 0;
+    if (fwver != NULL && fwverSize > 0)
+        fwver[0] = '\0';
+    if (fwverraw != NULL && fwverrawSize > 0)
+        fwverraw[0] = '\0';
+    if (fwverdate != NULL && fwverdateSize > 0)
+        fwverdate[0] = '\0';
+
+    /* mt76_connac_mcu_restart(): NIC_POWER_CTRL(0x04) {1,0,0,0}, no wait. */
+    {
+        uint8_t pmreq[4] = { 1, 0, 0, 0 };
+        (void)mcuSendCmdNoWait(MWX7925_MCU_CMD(MWX7925_MCU_CMD_NIC_POWER_CTRL),
+                               pmreq, sizeof(pmreq));
+    }
+    if (regPoll(MT_CONN_ON_MISC, MWX7925_TOP_MISC2_FW_PWR_ON,
+                MWX7925_TOP_MISC2_FW_PWR_ON, 1000) != 0) {
+        MTK_ERR("%s: MT7925 FW_PWR_ON poll timeout, continuing\n", __FUNCTION__);
+    }
+
+    rv = mcuSemCtrl(true);
+    if (rv == 1) {
+        /* PATCH_IS_DL: ROM patch already downloaded; skip patch section and
+         * go straight to RAM (Linux mt76_connac2_load_patch early return). */
+        nPatch = 0;
+        rv = 0;
+    } else if (rv == 0) {
+        semHeld = true;
+        if (!mwx7925FwValidatePatch(praw, prawlen, &nPatch)) {
+            snprintf(step, stepSize, "patch-bad");
+            rv = EINVAL;
+            goto done;
+        }
+        for (i = 0; i < nPatch; i++) {
+            struct Mwx7925PatchSecInfo si;
+            uint8_t req[12];
+            uint32_t mode;
+
+            if (!mwx7925FwPatchSecParse(praw, prawlen, i, &si) ||
+                (si.type & MWX7925_PATCH_SEC_TYPE_MASK) !=
+                    MWX7925_PATCH_SEC_TYPE_INFO) {
+                snprintf(step, stepSize, "patch-sec%u", (unsigned)i);
+                rv = EINVAL;
+                goto done;
+            }
+            mode = mwx7925FwPatchDataMode(si.secKeyIdx);
+            mwx7925FwFillInitDownloadReq(req, si.addr, si.len, mode);
+            rv = mcuSendWait(mwx7925FwInitDownloadCmd(si.addr), req,
+                             sizeof(req), NULL);
+            if (rv != 0) {
+                snprintf(step, stepSize, "patch-dl%u", (unsigned)i);
+                goto done;
+            }
+            rv = mcuSendFirmwareMt7925(praw + si.offs, si.len, 4096);
+            if (rv != 0) {
+                snprintf(step, stepSize, "patch-send%u", (unsigned)i);
+                goto done;
+            }
+        }
+        rv = mcuStartPatch();
+        if (rv != 0) {
+            snprintf(step, stepSize, "patch-start");
+            goto done;
+        }
+        rv = mcuSemCtrl(false);
+        semHeld = false;
+        if (rv != 0) {
+            snprintf(step, stepSize, "sem-release");
+            goto done;
+        }
+    } else {
+        snprintf(step, stepSize, "sem-get:%d", rv);
+        goto done;
+    }
+
+    /* ---- RAM code ---- */
+    if (!mwx7925FwValidateRam(fwraw, fwrawlen, NULL, NULL) ||
+        !mwx7925FwParseTrailer(fwraw, fwrawlen, &ti)) {
+        snprintf(step, stepSize, "fw-bad");
+        rv = EINVAL;
+        goto done;
+    }
+    if (fwverraw != NULL)
+        strlcpy(fwverraw, ti.fwVer, fwverrawSize);
+    if (fwverdate != NULL)
+        strlcpy(fwverdate, ti.buildDate, fwverdateSize);
+    if (fwver != NULL) {
+        bool placeholder = true;
+        for (int k = 0; k < 10; k++) {
+            char c = fwverraw != NULL ? fwverraw[k] : '\0';
+            if (c != '\0' && c != '_' && c != ' ' && c != '0') {
+                placeholder = false;
+                break;
+            }
+        }
+        if (placeholder && fwverdate != NULL && fwverdate[0] != '\0')
+            strlcpy(fwver, fwverdate, fwverSize);
+        else if (fwverraw != NULL)
+            strlcpy(fwver, fwverraw, fwverSize);
+        else
+            fwver[0] = '\0';
+    }
+    strlcpy(fFwVer, fwver != NULL ? fwver : "", sizeof(fFwVer));
+    strlcpy(fFwBuild, fwverdate != NULL ? fwverdate : "", sizeof(fFwBuild));
+    if (fwverraw != NULL)
+        hwProp("MtkFwVerRaw", fwverraw);
+    if (fwverdate != NULL && fwverdate[0] != '\0')
+        hwProp("MtkFwBuild", fwverdate);
+
+    if (!mwx7925FwRamStartParams(fwraw, fwrawlen, &override, &option)) {
+        snprintf(step, stepSize, "fw-bad");
+        rv = EINVAL;
+        goto done;
+    }
+    nRam = ti.nRegion;
+    for (i = 0; i < nRam; i++) {
+        struct Mwx7925FwRegionInfo ri;
+        uint8_t req[12];
+        uint32_t mode;
+
+        if (!mwx7925FwRamRegion(fwraw, fwrawlen, i, &ri)) {
+            snprintf(step, stepSize, "fw-region%u", (unsigned)i);
+            rv = EINVAL;
+            goto done;
+        }
+        if (ri.featureSet & MWX7925_FW_FEATURE_NON_DL)
+            continue;
+        mode = mwx7925FwRamDlMode(ri.featureSet, false);
+        mwx7925FwFillInitDownloadReq(req, ri.addr, ri.len, mode);
+        rv = mcuSendWait(mwx7925FwInitDownloadCmd(ri.addr), req,
+                         sizeof(req), NULL);
+        if (rv != 0) {
+            snprintf(step, stepSize, "fw-dl%u", (unsigned)i);
+            goto done;
+        }
+        rv = mcuSendFirmwareMt7925(fwraw + ri.dataOffset, ri.len, 4096);
+        if (rv != 0) {
+            snprintf(step, stepSize, "fw-send%u", (unsigned)i);
+            goto done;
+        }
+    }
+    {
+        uint8_t req[8];
+        mwx7925FwFillStartReq(req, override, option);
+        rv = mcuSendWait(MWX7925_MCU_CMD(MWX7925_MCU_CMD_FW_START_REQ),
+                         req, sizeof(req), NULL);
+        if (rv != 0) {
+            snprintf(step, stepSize, "fw-start");
+            goto done;
+        }
+    }
+    if (regPoll(MT_CONN_ON_MISC, MT_TOP_MISC2_FW_N9_RDY,
+                MT_TOP_MISC2_FW_N9_RDY, 1500) != 0) {
+        snprintf(step, stepSize, "fw-ready-timeout");
+        rv = ETIMEDOUT;
+        goto done;
+    }
+    rv = 0;
+    if (patchRegionsOut != NULL)
+        *patchRegionsOut = nPatch;
+
+done:
+    if (semHeld)
+        (void)mcuSemCtrl(false);
+    return rv;
+}
+
 int MtkMwx::
 mwxLoadFirmware()
 {
@@ -13208,6 +17211,37 @@ mwxLoadFirmware()
                             (uint)fwdat->getLength())) {
         snprintf(step, sizeof(step), "uncompress");
         rv = EINVAL;
+        goto done;
+    }
+
+    if (fHwType == MWX_HW_MT7925) {
+        rv = mwxLoadFirmwareMt7925(praw, prawlen, fwraw, fwrawlen,
+                                   step, sizeof(step), fwver, sizeof(fwver),
+                                   fwverraw, sizeof(fwverraw),
+                                   fwverdate, sizeof(fwverdate), &n_region);
+        if (rv == 0) {
+            const uint8_t *clcp = NULL;
+            uint32_t clclen = 0;
+            hwProp("MtkFwVer", fwver);
+            if (mwx7925FwFindClcRegion(fwraw, fwrawlen, &clcp, &clclen) &&
+                clclen > 0u) {
+                uint8_t *copy = (uint8_t *)malloc(clclen, 0, 0);
+                if (copy != NULL) {
+                    memcpy(copy, clcp, clclen);
+                    if (fMt7925Clc != NULL)
+                        ::free(fMt7925Clc);
+                    fMt7925Clc = copy;
+                    fMt7925ClcLen = clclen;
+                    hwProp("MtkMt7925ClcFw", "ok");
+                } else {
+                    hwProp("MtkMt7925ClcFw", "unavailable:alloc");
+                }
+            } else {
+                hwProp("MtkMt7925ClcFw", "unavailable:missing");
+            }
+            XYLog("%s: MT7925 firmware loaded (ver %.10s, patch regions=%u clc=%u)\n",
+                  __FUNCTION__, fwver, n_region, (unsigned)fMt7925ClcLen);
+        }
         goto done;
     }
 
@@ -13406,7 +17440,7 @@ done:
         char diag[64];
         snprintf(diag, sizeof(diag), "unavailable:%s", step);
         hwProp("MtkFw", diag);
-        XYLog("%s: firmware download failed at %s (rv=%d)\n", __FUNCTION__, step, rv);
+        MTK_ERR("%s: firmware download failed at %s (rv=%d)\n", __FUNCTION__, step, rv);
     }
     if (praw != NULL) ::free(praw);
     if (fwraw != NULL) ::free(fwraw);

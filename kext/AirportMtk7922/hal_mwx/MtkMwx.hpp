@@ -19,6 +19,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <kern/thread_call.h>
 #include <libkern/c++/OSMetaClass.h>
 
 #include <HAL/MtkHalService.hpp>
@@ -65,6 +66,10 @@ public:
     /* Boot/association timeline ring (published as MtkEvtLog); safe to call
      * from net80211/WCL callbacks as well as the RX poll thread. */
     void noteEvent(const char *fmt, ...);
+    void shutdownLeave() override;
+    /* Firmware crash recovery worker (runs on a thread_call, not the
+     * controller workloop, so WCL lifecycle notifications are safe). */
+    void crashRecoveryThread();
     /* Reconnect fast path: when a join targets the BSS we were just
      * associated with (e.g. the AP's 3s DEAUTH r=2 after power toggle),
      * allow the next hw scan to cover only its known channel.  Falls back
@@ -81,6 +86,15 @@ public:
     uint8_t joinFastScanChan() const {
         return fScanFastDone ? fJoinScanChan : 0;
     }
+    /* Start/restart a hardware scan for a new WCL scan request even when
+     * net80211 is already in S_SCAN (end_scan single-pass return leaves the
+     * state in SCAN without an active scan; otherwise the next WCL scan
+     * request would sit until the 20s scanSource timeout). */
+    void requestWclScanStart() {
+        fScanPending = true;
+        if (fScanActive)
+            fScanRestartReq = true;
+    }
     /* Record AP DEAUTH r=2 time: if airportd re-joins late (>5.5s), allow
      * another targeted fast scan even after the rapid-retry streak cap. */
     /* Wait (bounded) for leave-frame TXS completion + TX DMA consume before
@@ -93,8 +107,26 @@ public:
                      uint32_t mgmtBefore, uint32_t failBefore,
                      uint32_t errBefore);
     void noteDeauthForFastScan(uint32_t reason) {
-        if (reason == 2)
-            fLastDeauthTick = mach_absolute_time();
+        if (reason == 2) {
+            uint64_t now = mach_absolute_time();
+            fLastDeauthTick = now;
+            /* Each AP-initiated DEAUTH r=2 opens a fresh airportd re-join;
+             * allow its targeted single-channel fast-scan (0.27s) again
+             * instead of falling back to a ~3s full scan after 2 fast tries. */
+            fFastScanStreak = 0;
+            /* Diagnose the failed RUN window: did the AP send any data
+             * (EAPOL retries) to us, or only beacons? */
+            noteEvent("DEARUN ms=%llu data=%u prot=%u bcn=%u mgmt=%u ctl=%u notme=%u obss=%u eap=%u",
+                      (unsigned long long)(fRunTick ? (now - fRunTick) / 1000000ULL : 0ULL),
+                      (unsigned)(fRunDataRx - fRunBaseData),
+                      (unsigned)(fRunProtRx - fRunBaseProt),
+                      (unsigned)(fRunBeaconRx - fRunBaseBeacon),
+                      (unsigned)(fRunMgmtOther - fRunBaseMgmtOther),
+                      (unsigned)(fRunCtlRx - fRunBaseCtl),
+                      (unsigned)(fRxDropNotMe - fRunBaseNotMe),
+                      (unsigned)(fRxDropOtherBss - fRunBaseObss),
+                      (unsigned)(fRxEapol - fRunEapolBase));
+        }
     }
     /* WCL leaveWCLNetwork() already transmitted RUN->leave DISASSOC+DEAUTH
      * (and at power-off both get TXS 1/1 in ~1ms).  disable() uses this to
@@ -144,6 +176,7 @@ public:
 
     // P4: periodic RX poll + scan state machine (MtkHalService)
     int pollRx() override;
+    void setCountryCode(const char *cc) override;
     int handleNewState(struct ieee80211com *ic, int nstate, int arg);
     int handleAmpduRxStart(struct ieee80211com *ic, struct ieee80211_node *ni,
                            uint8_t tid);
@@ -191,6 +224,7 @@ private:
     int mcuDrvPmctrl();
     int hwWfsysReset();
     void hwIntMask();
+    void hwWfdmaMt7925Extras();
     /* P5 sleep/wake: Linux/OpenBSD MT7921 suspend/resume protocol */
     int hwSuspend();
     int hwResume();
@@ -263,17 +297,27 @@ private:
     int mcuPollRx();
     int mcuPollRing(MwxDmaQueue *q, MwxDmaBuf *b);
     int mcuSendCmd(uint32_t cmd, const void *data, size_t len);
+    int mcuSendCmdNoWait(uint32_t cmd, const void *data, size_t len);
     int mcuWaitResp(uint8_t seq, uint32_t *val, int timeoutMs);
     int mcuSendWait(uint32_t cmd, const void *data, size_t len, uint32_t *val);
     int mcuSemCtrl(bool get);
     int mcuInitDownload(uint32_t addr, uint32_t len, uint32_t mode);
     int mcuSendFirmware(const uint8_t *data, size_t len, size_t maxLen);
+    int mcuSendFirmwareMt7925(const uint8_t *data, size_t len, size_t maxLen);
+    int mwxLoadFirmwareMt7925(const uint8_t *praw, uint32_t prawlen,
+                              const uint8_t *fwraw, uint32_t fwrawlen,
+                              char *step, size_t stepSize,
+                              char *fwver, size_t fwverSize,
+                              char *fwverraw, size_t fwverrawSize,
+                              char *fwverdate, size_t fwverdateSize,
+                              uint32_t *patchRegionsOut);
     int mcuStartPatch();
     int mcuStartFirmware(uint32_t addr, uint32_t option);
     int mwxLoadFirmware();
     uint8_t fMcuSeq;
     uint8_t fMcuWaitDone[16];
     uint32_t fMcuWaitInt[16];
+    int32_t fMcuWaitErr[16];
     uint32_t fMcuWaitCmd[16];
     uint8_t fMcuDbgHdr[12];     /* first drained MCU RX packet's 12-byte mcu_rxd */
     uint32_t fMcuDbgLen;        /* its HW-reported length */
@@ -302,6 +346,7 @@ private:
     int mcuSetRateTxpower();
     int mcuRateTxpowerBand(int band, const uint8_t *chans, int n_chans, int is_last);
     int hwMacInit();
+    int mwx7925PreInit(struct ieee80211com *ic);
     int wtblUpdate(uint32_t idx);
     void macInitBand(uint32_t band);
     void macSetTiming(struct ieee80211_channel *chan);
@@ -315,6 +360,8 @@ private:
     int mcuSetRtsThresh(uint32_t val, uint8_t band);
     /* P5: station BSS info (BSSID/DTIM/beacon interval/QoS) + UNI PS/BCNFT */
     int mcuUpdateBss(struct ieee80211com *ic, struct ieee80211_node *ni);
+    int mwx7925BssUpdate(struct ieee80211com *ic, struct ieee80211_node *ni,
+                         bool active, bool associated, const char *tag);
     int mcuUniBssPs(uint8_t ps_state);
     int mcuUniBssBcnft(struct ieee80211com *ic, struct ieee80211_node *ni);
     uint32_t fAddDevStatus;
@@ -459,6 +506,10 @@ private:
     IOLock *fAwdlRxLock = nullptr;
 #endif
     int mcuSetChannel(struct ieee80211com *ic, struct ieee80211_node *ni);
+    int mcuSetAssociatedBss(struct ieee80211com *ic, struct ieee80211_node *ni,
+                            bool associated);
+    void teardownPeer(struct ieee80211com *ic, const char *tag);
+    void serviceCrashRecovery();
     int mcuStaUpdate(struct ieee80211com *ic, struct ieee80211_node *ni, bool add, bool isnew);
     int mcuStaBssUpdate(struct ieee80211com *ic, struct ieee80211_node *ni);
     int mcuStaKeyUpdate(struct ieee80211com *ic, struct ieee80211_key *k, bool add);
@@ -467,6 +518,9 @@ private:
     int assocSetup(struct ieee80211com *ic);
     void scanStartAsync(struct ieee80211com *ic);
     void reportRxTxProps(void);
+#ifdef MTK_DIAG
+    void reportRxTxPropsDiag(void);
+#endif
     void *fOrigNewstate;
     uint32_t fNsCount, fNsScan, fNsAuth, fNsAssoc, fNsRun, fNsInit;
     uint32_t fNsLastOstate, fNsLastNstate;
@@ -526,6 +580,22 @@ private:
     uint32_t fBssChanNext;
     void rememberBssChan(const uint8_t bssid[6], uint8_t chan);
     bool fCrashReported;
+    /* Firmware error recovery (coredump / SER / MCU command timeout):
+     * mirrors OpenBSD mwx_reset / Arxusion fullreset flow. */
+    bool fCrashPending;
+    bool fInReinit;
+    uint32_t fCrashReason;
+    uint32_t fCrashRecoveries;
+    uint32_t fMcuTimeouts;
+    uint32_t fMcuTimeoutStreak;
+    uint64_t fLastRecoverTick;
+    thread_call_t fRecoverCall;
+    /* Diagnostic MTLV trigger: runs shutdownLeave() on a thread_call thread
+     * (same context constraints as the XNU shutdown hook, separate from
+     * pollRx so TXS completion continues to be processed). */
+    thread_call_t fShutdownLeaveCall;
+    bool fRecoverScheduled;
+    bool fDeferDisable;
     uint32_t fAuthTestTries;
     uint64_t fAuthRetryTick;
     uint32_t fScanPolls, fScanAsyncRuns, fScanAsyncDone, fScanAsyncTimeout;
@@ -632,10 +702,13 @@ private:
     uint32_t fRunSnapLen;
     uint8_t fRunSnapValid, fRunSnapFc[2], fRunSnap[24];
     uint32_t fRunMgmtOther, fRunCtlRx;
+    uint32_t fRunBaseData, fRunBaseBeacon, fRunBaseProt, fRunBaseMgmtOther;
+    uint32_t fRunBaseCtl, fRunBaseNotMe, fRunBaseObss;
     uint32_t fTxMgmtSnapLen, fRxAssocSnapLen;
     uint8_t fTxMgmtSnap[128], fRxAssocSnap[128];
     uint32_t fPollTicks;
     uint32_t fLastStaState;
+    uint32_t fRelWpaSig;   /* Release compact MtkWpa change detector */
     bool fScanPending;
     bool fInNewState;
     bool fPendingNsValid;
@@ -659,6 +732,19 @@ private:
     uint32_t fTxRaceCount;
     uint32_t fRxAuthResp, fRxAssocResp;
     uint32_t fRxAction, fRxAmsdu, fRxAmpdu;
+    uint32_t fRxHdrTrans, fRxHdrTransDrop, fRxCtlBar;
+    uint8_t fMt7925RxTmp[4096];   /* P10-4d: MT7925 RX pad-strip/translated scratch */
+    /* P10-4f: HDR_TRANS A-MSDU split-subframe assembler -> synthetic QoS A-MSDU */
+    uint8_t fMt7925AmsduBuf[4096];
+    uint32_t fMt7925AmsduLen;
+    uint16_t fMt7925AmsduSeq;
+    uint16_t fMt7925AmsduQos;
+    uint64_t fMt7925AmsduTick;
+    uint8_t fMt7925AmsduChan;
+    int8_t fMt7925AmsduRssi;
+    bool fMt7925AmsduHwdec;
+    bool fMt7925AmsduActive;
+    void mwx7925FlushTransAmsdu();
     uint32_t fActCount, fActLen;
     uint8_t fActBuf[32];
     uint32_t fBaRespN, fBaRespStatus, fBaRespTid, fBaRespBufsz;
@@ -698,6 +784,43 @@ private:
     bool fCurChanValid;
     bool fAuthTestDone;
     bool fFwLoaded;
+    bool fMt7925BringupOnly;   /* P10-2t: MT7925 firmware/NIC-cap bring-up only
+                                * (Connac2 scan/join/data paths gated off) */
+    bool fMt7925PreInitOk;     /* P10-3a: MT7925 MDP/band/domain/RX-filter preinit ok */
+    /* P10-3b: MT7925 hw scan / scan-done / data-ring scan result injection */
+    int mwx7925ScanStart(struct ieee80211com *ic);
+    int mwx7925ScanStartEx(struct ieee80211com *ic, const uint8_t *chans,
+                           const uint8_t *bands, int n, uint16_t dwell);
+    int mwx7925ScanCancel();
+    int pollRxMt7925();
+    int mwx7925PollRxScan();
+    int mwx7925HandleRxPacket(const uint8_t *buf, uint32_t plen);
+    int mwx7925HandleTxs(const uint8_t *buf, uint32_t plen, bool mcuPath);
+    int mwx7925HandleTxFree(const uint8_t *buf, uint32_t plen);
+    int mwx7925ScanTest(struct ieee80211com *ic, bool leaveScan);
+    int mcuFwEfuseReadMt7925(uint32_t off, uint8_t *val);
+    int mcuPwrSendMt7925(const uint8_t *req, uint32_t len);
+    int mwx7925PwrSetup();
+    int mwx7925ReadAcpiTable(const char *name, uint8_t *out, uint32_t max);
+    int mwx7925DomainSetup(const char *ccArg);
+    void mwx7925CountrySelect(char out[3], const char **srcOut);
+    char fOsCountry[3];        /* P10-4m: country set by OS/WCL setCOUNTRY_CODE */
+    char fMt7925Country[3];    /* P10-4m: country last applied to MT7925 */
+    bool fMt7925CountryPending;/* P10-4m: re-apply domain+CLC/SKU when safe */
+    uint32_t fMt7925CountryChanges;
+    uint8_t *fMt7925Clc;       /* P10-4j: copied FW_TYPE_CLC region from RAM fw */
+    uint32_t fMt7925ClcLen;
+    uint8_t fMt7925HifIdle;    /* P10-4x: HIF_CTRL suspend-idle event seen */
+    uint8_t fMt7925HifResumed; /* P10-4x: HIF_CTRL resume event seen */
+    uint32_t fMt7925HifEvents; /* P10-4x: HIF_CTRL unsolicited events parsed */
+    bool fMt7925ScanActive;
+    bool fMt7925ScanDone;
+    uint8_t fMt7925ScanSeq;
+    uint32_t fMt7925ScanStartNs;
+    uint32_t fMt7925ScanRuns, fMt7925ScanDones, fMt7925ScanTimeouts;
+    uint32_t fMt7925ScanRxFrames, fMt7925ScanBcn, fMt7925ScanProbe;
+    uint32_t fMt7925ScanInjected, fMt7925ScanInjectFail;
+    uint32_t fMt7925ScanBeacons, fMt7925ScanSeqDone;
     bool fMacInited;
     uint8_t fRealMac[6];
     bool fHaveMac;

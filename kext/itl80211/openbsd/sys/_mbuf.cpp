@@ -456,7 +456,9 @@ static IOReturn _if_input(OSObject *target, void *arg0, void *arg1, void *arg2, 
     bool isEmpty = true;
     struct _ifnet *ifq = (struct _ifnet *)arg0;
     struct mbuf_list *ml = (struct mbuf_list *)arg1;
+#ifdef MTK_DIAG
     uint64_t i0 = mach_absolute_time();
+#endif
 
     MBUF_LIST_FOREACH(ml, m) {
         if (ifq->iface == NULL) {
@@ -475,13 +477,19 @@ static IOReturn _if_input(OSObject *target, void *arg0, void *arg1, void *arg2, 
                 mlen = mbuf_len(m);
             if (mlen >= 14) {
                 if (mbuf_len(m) >= mlen && mbuf_data(m) != NULL) {
+#ifdef MTK_DIAG
                     mtk_tcp_diag_rx_pkt((const uint8_t *)mbuf_data(m), mlen);
+#endif
                     mtk_icmp_diag_reply_pkt((const uint8_t *)mbuf_data(m), mlen);
                 } else if (mlen <= 2048) {
                     uint8_t tmp[2048];
+#ifdef MTK_DIAG
                     gMtkTcpRx.copydata_path++;
+#endif
                     if (mbuf_copydata(m, 0, mlen, tmp) == 0) {
+#ifdef MTK_DIAG
                         mtk_tcp_diag_rx_pkt(tmp, mlen);
+#endif
                         mtk_icmp_diag_reply_pkt(tmp, mlen);
                     }
                 }
@@ -495,6 +503,7 @@ static IOReturn _if_input(OSObject *target, void *arg0, void *arg1, void *arg2, 
     if (!isEmpty) {
         ifq->iface->flushInputQueue();
     }
+#ifdef MTK_DIAG
     {
         uint64_t d = mach_absolute_time() - i0;
         if (d > gMtkIfInDurMax)
@@ -502,6 +511,7 @@ static IOReturn _if_input(OSObject *target, void *arg0, void *arg1, void *arg2, 
         gMtkIfInDurSum += d;
         gMtkIfInN++;
     }
+#endif
     return kIOReturnSuccess;
 }
 

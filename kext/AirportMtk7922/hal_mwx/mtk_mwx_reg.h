@@ -29,6 +29,8 @@
 /* Host interface interrupt control */
 #define MT_MCU2HOST_SW_INT_ENA          0xd41f4
 #define MT_MCU_CMD_WAKE_RX_PCIE         (1U << 0)
+#define MT_MCU_CMD_STOP_DMA_FW_RELOAD   (1U << 1)
+#define MT_MCU_CMD_STOP_DMA             (1U << 2)
 #define MT_MCU_CMD                      0xd41f0
 #define MT_WFDMA0_HOST_INT_STA          0xd4200
 #define MT_WFDMA0_HOST_INT_ENA          0xd4204

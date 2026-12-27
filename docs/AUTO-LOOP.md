@@ -12,7 +12,7 @@
 | 自动检查 | `tools/p1_autocheck.sh` + `tools/p1_analyze.py` | 每个 boot 首次运行时采集 kext/ioreg/硬件端口/内核日志/panic → 输出 `SUMMARY: PASS|FAIL(...)` → 刷新面板 → 系统通知 |
 | 闭环入口 | `tools/auto_loop.sh` | 登录后**常驻长跑**（单实例锁）：每 boot 首次检查一次，然后同 boot 内连续续跑无头 Claude；无进展/异常进入空闲并周期重试 |
 | 续跑提示词 | `tools/auto_prompt.md` | 告知无头 Claude：普通轮次只开发不重启；合并验证点，只在验证点 deploy + auto_reboot |
-| 部署脚本 | `tools/deploy_usb.sh` + `tools/oc_add_kext.py` | 把 `kext/build/Release/AirportMtk7922.kext` 写入 TomU100 优盘 EFI（拒绝内置盘），幂等更新 `Kernel → Add` |
+| 部署脚本 | `tools/deploy_usb.sh` + `tools/oc_add_kext.py` | 把 `kext/build/sonoma-Release/AirportMtk7922.kext` 写入 TomU100 优盘 EFI（拒绝内置盘），幂等更新 `Kernel → Add` |
 | 重启脚本 | `tools/auto_reboot.sh` | 真机验证点用：受配额限制；支持 `verify-mode`：`auto` 直接重启 / `manual` 只写 `VERIFY-PENDING` 等手动重启 |
 | root helper | `tools/helper/mtk7922-helper` → `/usr/local/sbin/mtk7922-helper` | 唯一 root 入口：`mount-efi` / `unmount-efi` / `reboot` / `status`（操作 `disk3s1`） |
 | 一次性安装 | `tools/install-autoloop-privileges.sh` | 以 root 安装 helper 并写 `/etc/sudoers.d/mtk7922-autoloop`（仅免密放行该 helper） |

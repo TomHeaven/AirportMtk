@@ -76,11 +76,15 @@ int	ieee80211_debug = 0;
 
 ///compat for undefined symbols
 int _stop(struct kmod_info*, void*) {
+#ifdef MTK_DIAG
     IOLog("_stop(struct kmod_info*, void*) has been invoked\n");
+#endif
     return 0;
 };
 int _start(struct kmod_info*, void*) {
+#ifdef MTK_DIAG
     IOLog("_start(struct kmod_info*, void*) has been invoked\n");
+#endif
     return 0;
 };
 ///
@@ -225,7 +229,9 @@ ieee80211_channel_init(struct _ifnet *ifp)
 void
 ieee80211_ifattach(struct _ifnet *ifp, IOEthernetController *controller)
 {
+#ifdef MTK_DIAG
     IOLog("ieee80211_ifattach\n");
+#endif
     struct ieee80211com *ic = (struct ieee80211com *)ifp;
     
     ifp->controller = controller;

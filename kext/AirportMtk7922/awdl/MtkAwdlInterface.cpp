@@ -10,6 +10,13 @@
 #include <HAL/Awdl/AWDLVisitPlan.hpp>
 #include <HAL/MtkAwdlDiagnostics.hpp>
 #include <libkern/sysctl.h>
+#include <HAL/MtkBuildDiag.hpp>
+
+#ifdef MTK_DIAG
+#define MTK_AWDL_LOGI(...) IOLog(__VA_ARGS__)
+#else
+#define MTK_AWDL_LOGI(...) do { } while (0)
+#endif
 
 OSDefineMetaClassAndStructors(MtkAWDLInterface, IO80211AWDLProtocol)
 
@@ -126,7 +133,7 @@ extern "C" void mtkAwdlAbiDiag(IOService *target)
              names[0], found[0], names[1], found[1], names[2], found[2],
              names[3], found[3], names[4], found[4], names[5], found[5],
              names[6], found[6], foundPure2, zero563);
-    target->setProperty("MtkAwdlAbiDiag", msg);
+    mtkDiagSetProp(target, "MtkAwdlAbiDiag", msg);
     (void)expect;
 }
 
@@ -141,7 +148,7 @@ IOReturn MtkAWDLInterface::record(const char *operation, IOReturn result)
     const bool changed = !number || number->unsigned32BitValue() != code;
     OSSafeReleaseNULL(previous);
     if (changed) {
-        setProperty(key, code, 32);
+        mtkDiagSetProp(this, key, code, 32);
         const unsigned event = __atomic_add_fetch(&configurationChanges, 1, __ATOMIC_RELAXED);
         if (event <= 48) {
             char eventKey[40];
@@ -149,9 +156,9 @@ IOReturn MtkAWDLInterface::record(const char *operation, IOReturn result)
             snprintf(eventKey, sizeof(eventKey), "MtkAwdlCallback%02u", event);
             snprintf(detail, sizeof(detail), "%llu us %s result=0x%x",
                      static_cast<unsigned long long>(clockUS()), operation, code);
-            setProperty(eventKey, detail);
+            mtkDiagSetProp(this, eventKey, detail);
         }
-        IOLog("MTK AWDL: configuration callback #%u %s result=0x%x\n", event, operation, code);
+        MTK_AWDL_LOGI("MTK AWDL: configuration callback #%u %s result=0x%x\n", event, operation, code);
     }
     return result;
 }
@@ -395,7 +402,7 @@ IOReturn MtkAWDLInterface::setAWDL_MASTER_CHANNEL(apple80211_awdl_master_channel
     return configure(__func__, [&] {
         const IOReturn result = configuration.setMasterChannel(data);
         if (result == kIOReturnSuccess)
-            setProperty("MtkAwdlMasterChannel", data->master_channel, 32);
+            mtkDiagSetProp(this, "MtkAwdlMasterChannel", data->master_channel, 32);
         return result;
     });
 }
@@ -410,7 +417,7 @@ IOReturn MtkAWDLInterface::setAWDL_SECONDARY_MASTER_CHANNEL(apple80211_awdl_seco
     return configure(__func__, [&] {
         const IOReturn result = configuration.setSecondaryMasterChannel(data);
         if (result == kIOReturnSuccess)
-            setProperty("MtkAwdlSecondaryMasterChannel", data->secondary_master_channel, 32);
+            mtkDiagSetProp(this, "MtkAwdlSecondaryMasterChannel", data->secondary_master_channel, 32);
         return result;
     });
 }
@@ -447,7 +454,7 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_STATE(apple80211_awdl_sync_state *data)
     return configure(__func__, [&] {
         const IOReturn result = configuration.setSyncState(data);
         if (result == kIOReturnSuccess)
-            setProperty("MtkAwdlSyncStateRequested", data->state, 32);
+            mtkDiagSetProp(this, "MtkAwdlSyncStateRequested", data->state, 32);
         return result;
     });
 }
@@ -467,7 +474,7 @@ IOReturn MtkAWDLInterface::getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *da
     return configure(__func__, [&] {
         const IOReturn result = configuration.readSyncEnabled(data);
         if (result == kIOReturnSuccess)
-            setProperty("MtkAwdlSyncReadbackEnabled", data->enabled != 0);
+            mtkDiagSetProp(this, "MtkAwdlSyncReadbackEnabled", data->enabled != 0);
         return result;
     });
 }
@@ -475,9 +482,9 @@ IOReturn MtkAWDLInterface::getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *da
 IOReturn MtkAWDLInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *data)
 {
     return configure(__func__, [&] {
-        setProperty("MtkAwdlSyncEnableCalls", ++syncEnableCalls, 32);
+        mtkDiagSetProp(this, "MtkAwdlSyncEnableCalls", ++syncEnableCalls, 32);
         if (data)
-            setProperty("MtkAwdlSyncEnableLastValue", data->enabled, 32);
+            mtkDiagSetProp(this, "MtkAwdlSyncEnableLastValue", data->enabled, 32);
         const IOReturn result = configuration.setSyncEnabled(data);
         if (result == kIOReturnSuccess) {
             if (!data->enabled) {
@@ -487,12 +494,12 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *da
                 masterIndicationLength = 0;
                 masterIndicationHasAirDropPtr = false;
                 masterIndicationHasAirDrop = false;
-                setProperty("MtkAwdlMIAirDropPTR", UInt64(0), 32);
-                setProperty("MtkAwdlMIServiceRecordStatus", "sync disabled");
-                setProperty("MtkAwdlMIServicesCurrent", UInt64(0), 32);
-                setProperty("MtkAwdlMIAirDrop", false);
+                mtkDiagSetProp(this, "MtkAwdlMIAirDropPTR", UInt64(0), 32);
+                mtkDiagSetProp(this, "MtkAwdlMIServiceRecordStatus", "sync disabled");
+                mtkDiagSetProp(this, "MtkAwdlMIServicesCurrent", UInt64(0), 32);
+                mtkDiagSetProp(this, "MtkAwdlMIAirDrop", false);
             }
-            setProperty("MtkAwdlSyncRequested", data->enabled != 0);
+            mtkDiagSetProp(this, "MtkAwdlSyncRequested", data->enabled != 0);
         }
         return result;
     });
@@ -524,7 +531,7 @@ IOReturn MtkAWDLInterface::setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(
                 masterIndicationHasAirDropPtr, masterIndicationHasAirDrop,
                 lastCompletions.ch149Allowed);
             wakePlan = !wasBoost && nowBoost;
-            setProperty("MtkAwdlSequenceLength", data->length, 32);
+            mtkDiagSetProp(this, "MtkAwdlSequenceLength", data->length, 32);
         }
         return rv;
     });
@@ -539,7 +546,7 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_fram
         const IOReturn result = configuration.setFrameTemplate(data);
         if (result == kIOReturnSuccess) {
             const uint32_t tplLen = configuration.frameTemplateLength();
-            setProperty("MtkAwdlTemplateBytes", tplLen, 32);
+            mtkDiagSetProp(this, "MtkAwdlTemplateBytes", tplLen, 32);
             const uint8_t *tpl = configuration.frameTemplate();
             char tlvs[192] = {};
             char tlv7[64] = {};
@@ -568,13 +575,13 @@ IOReturn MtkAWDLInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_fram
                     dumpTlv(tlv17, sizeof(tlv17), tpl + off + 3, sz, 64);
                 off += 3 + sz;
             }
-            setProperty("MtkAwdlTemplateTlvs", tlvs);
+            mtkDiagSetProp(this, "MtkAwdlTemplateTlvs", tlvs);
             if (tlv7[0] != '\0')
-                setProperty("MtkAwdlTemplateTlv7", tlv7);
+                mtkDiagSetProp(this, "MtkAwdlTemplateTlv7", tlv7);
             if (tlv12[0] != '\0')
-                setProperty("MtkAwdlTemplateTlv12", tlv12);
+                mtkDiagSetProp(this, "MtkAwdlTemplateTlv12", tlv12);
             if (tlv17[0] != '\0')
-                setProperty("MtkAwdlTemplateTlv17", tlv17);
+                mtkDiagSetProp(this, "MtkAwdlTemplateTlv17", tlv17);
         }
         return result;
     });
@@ -605,9 +612,9 @@ IOReturn MtkAWDLInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request 
     // The controller gate protects the template while we validate and copy it.
     bool wakePlan = false;
     const IOReturn result = configure(__func__, [&] {
-        setProperty("MtkAwdlMIRequests", ++masterIndicationRequests, 32);
+        mtkDiagSetProp(this, "MtkAwdlMIRequests", ++masterIndicationRequests, 32);
         auto reject = [this](const char *reason, IOReturn code) {
-            setProperty("MtkAwdlMILastRejection", reason);
+            mtkDiagSetProp(this, "MtkAwdlMILastRejection", reason);
             return code;
         };
         if (!workLoop || !workLoop->inGate())
@@ -645,29 +652,29 @@ IOReturn MtkAWDLInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request 
         masterIndicationHasAirDrop = services.airDrop;
         wakePlan = !wasAirDrop && (masterIndicationHasAirDropPtr || masterIndicationHasAirDrop);
         if (changed) {
-            setProperty("MtkAwdlMIAirDropPTR", services.airDropPtrs, 32);
-            setProperty("MtkAwdlMIAirDropOtherTypes", services.airDropOtherTypes, 32);
-            setProperty("MtkAwdlMIAirDropBadLengths", services.airDropBadLengths, 32);
-            setProperty("MtkAwdlMIAirDropBadTargets", services.airDropBadTargets, 32);
-            setProperty("MtkAwdlMIAirDropShortTargets", services.airDropShortTargets, 32);
-            setProperty("MtkAwdlMIAirDropCorroborated", services.airDropCorroborated, 32);
-            setProperty("MtkAwdlMIAirDropTargetBytes", services.airDropTargetBytes, 32);
-            setProperty("MtkAwdlMIAirDropTargetLabelBytes", services.airDropTargetLabelBytes, 32);
-            setProperty("MtkAwdlMIAirDropOtherHints", services.airDropOtherHints, 32);
-            setProperty("MtkAwdlMIServiceUnknownLayouts", services.serviceUnknownLayouts, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIAirDropPTR", services.airDropPtrs, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIAirDropOtherTypes", services.airDropOtherTypes, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIAirDropBadLengths", services.airDropBadLengths, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIAirDropBadTargets", services.airDropBadTargets, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIAirDropShortTargets", services.airDropShortTargets, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIAirDropCorroborated", services.airDropCorroborated, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIAirDropTargetBytes", services.airDropTargetBytes, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIAirDropTargetLabelBytes", services.airDropTargetLabelBytes, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIAirDropOtherHints", services.airDropOtherHints, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIServiceUnknownLayouts", services.serviceUnknownLayouts, 32);
             const char *status = services.airDropPtrs ? "AirDrop PTR decoded" :
                 services.airDropBadLengths || services.airDropBadTargets ? "AirDrop PTR rejected" :
                 services.airDropOtherHints || services.serviceUnknownLayouts ? "unresolved service record" :
                 services.airDropOtherTypes ? "AirDrop owner with other DNS type" : "no AirDrop PTR recognized";
-            setProperty("MtkAwdlMIServiceRecordStatus", status);
+            mtkDiagSetProp(this, "MtkAwdlMIServiceRecordStatus", status);
         }
         serviceRecordsReceived += services.records;
-        setProperty("MtkAwdlMIAccepted", ++masterIndicationAccepted, 32);
-        setProperty("MtkAwdlMIServicesReceived", serviceRecordsReceived, 64);
+        mtkDiagSetProp(this, "MtkAwdlMIAccepted", ++masterIndicationAccepted, 32);
+        mtkDiagSetProp(this, "MtkAwdlMIServicesReceived", serviceRecordsReceived, 64);
         if (changed) {
-            setProperty("MtkAwdlMIBytes", length, 32);
-            setProperty("MtkAwdlMIServicesCurrent", services.records, 32);
-            setProperty("MtkAwdlMIAirDrop", services.airDrop);
+            mtkDiagSetProp(this, "MtkAwdlMIBytes", length, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIServicesCurrent", services.records, 32);
+            mtkDiagSetProp(this, "MtkAwdlMIAirDrop", services.airDrop);
             char tlvDesc[128] = {};
             if (!services.airDrop || !services.airDropPtrs) {
                 size_t used = 0;
@@ -687,7 +694,7 @@ IOReturn MtkAWDLInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request 
                     off += 3 + bl;
                 }
             }
-            IOLog("MTK AWDL: native MI bytes=%u serviceTLVs=%u airDrop=%u airDropPtrs=%u badLen=%u badTgt=%u hints=%u unk=%u%s%s%s\n",
+            MTK_AWDL_LOGI("MTK AWDL: native MI bytes=%u serviceTLVs=%u airDrop=%u airDropPtrs=%u badLen=%u badTgt=%u hints=%u unk=%u%s%s%s\n",
                   length, services.records, unsigned(services.airDrop), services.airDropPtrs,
                   services.airDropBadLengths, services.airDropBadTargets,
                   services.airDropOtherHints, services.serviceUnknownLayouts,
@@ -767,7 +774,7 @@ IOReturn MtkAWDLInterface::submitAction(IO80211Controller *controller, mbuf_t pa
             rxRejectMbuf, rxRejectChan, rxRejectRssi, rxRejectHdr, rxRejectBssid,
             rxRejectSig, rxRejectSub, rxRejectTlv, rxRejectNoSync, rxActionLinearized,
             channel, rssi, totalLen, size_t(mbuf_len(packet)), unsigned(mbuf_next(packet) != nullptr));
-        setProperty("MtkAwdlRxRejectDiag", diag);
+        mtkDiagSetProp(this, "MtkAwdlRxRejectDiag", diag);
         return kIOReturnBadArgument;
     }
     if (rssi >= 0 || rssi <= -128) {
@@ -782,7 +789,7 @@ IOReturn MtkAWDLInterface::submitAction(IO80211Controller *controller, mbuf_t pa
                 channel, rssi, totalLen,
                 sa ? sa[0] : 0, sa ? sa[1] : 0, sa ? sa[2] : 0,
                 sa ? sa[3] : 0, sa ? sa[4] : 0, sa ? sa[5] : 0);
-            setProperty("MtkAwdlRxRejectDiag", diag);
+            mtkDiagSetProp(this, "MtkAwdlRxRejectDiag", diag);
         }
         return kIOReturnBadArgument;
     }
@@ -820,7 +827,7 @@ IOReturn MtkAWDLInterface::submitAction(IO80211Controller *controller, mbuf_t pa
                 rname, channel, rssi, totalLen, failOff, b0, b1, b2, fc0, fc1, ver, sub,
                 sa ? sa[0] : 0, sa ? sa[1] : 0, sa ? sa[2] : 0,
                 sa ? sa[3] : 0, sa ? sa[4] : 0, sa ? sa[5] : 0);
-            setProperty("MtkAwdlRxRejectDiag", diag);
+            mtkDiagSetProp(this, "MtkAwdlRxRejectDiag", diag);
         }
         return kIOReturnBadArgument;
     }
@@ -853,14 +860,14 @@ IOReturn MtkAWDLInterface::submitAction(IO80211Controller *controller, mbuf_t pa
             }
             if (wantPeer) {
                 rxDumpMac = srcMac;
-                setProperty("MtkAwdlRxPeerFrameTlvs", ts);
-                setProperty("MtkAwdlRxPeerFrame", hx);
-                setProperty("MtkAwdlRxPeerFrameSub", UInt32(frame[30]), 32);
+                mtkDiagSetProp(this, "MtkAwdlRxPeerFrameTlvs", ts);
+                mtkDiagSetProp(this, "MtkAwdlRxPeerFrame", hx);
+                mtkDiagSetProp(this, "MtkAwdlRxPeerFrameSub", UInt32(frame[30]), 32);
             }
             if (wantMi) {
                 rxMiDumped = true;
-                setProperty("MtkAwdlRxPeerMITlvs", ts);
-                setProperty("MtkAwdlRxPeerMI", hx);
+                mtkDiagSetProp(this, "MtkAwdlRxPeerMITlvs", ts);
+                mtkDiagSetProp(this, "MtkAwdlRxPeerMI", hx);
             }
         }
     }
@@ -932,7 +939,7 @@ void MtkAWDLInterface::serviceNativeKeepalives(AirportItlwm *controller, uint64_
                                entry.lastActionRssi) == kIOReturnSuccess) {
             entry.keepaliveSeq = ItlAWDL::read16(frame + 22) >> 4;
             entry.lastKeepaliveUS = now;
-            setProperty("MtkAwdlNativeKeepalives", ++nativeKeepalives, 32);
+            mtkDiagSetProp(this, "MtkAwdlNativeKeepalives", ++nativeKeepalives, 32);
         }
     }
 }
@@ -948,16 +955,16 @@ void MtkAWDLInterface::observeAction(IO80211Controller *controller, mbuf_t packe
         ++rxActionRejected;
     // Keep a bounded amount of logging on the receive path.
     if (sample <= 8 || !(sample % 64)) {
-        setProperty("MtkAwdlRxCandidates", rxActionCandidates, 32);
-        setProperty("MtkAwdlRxSubmitted", rxActionSubmitted, 32);
-        setProperty("MtkAwdlRxRejected", rxActionRejected, 32);
-        setProperty("MtkAwdlRxBeforeNativeReady", rxActionBeforeNativeReady, 32);
-        setProperty("MtkAwdlRxWhileSyncOff", rxActionWhileSyncOff, 32);
-        setProperty("MtkAwdlRxChannel", channel, 32);
-        setProperty("MtkAwdlRxLastResult", static_cast<UInt32>(result), 32);
+        mtkDiagSetProp(this, "MtkAwdlRxCandidates", rxActionCandidates, 32);
+        mtkDiagSetProp(this, "MtkAwdlRxSubmitted", rxActionSubmitted, 32);
+        mtkDiagSetProp(this, "MtkAwdlRxRejected", rxActionRejected, 32);
+        mtkDiagSetProp(this, "MtkAwdlRxBeforeNativeReady", rxActionBeforeNativeReady, 32);
+        mtkDiagSetProp(this, "MtkAwdlRxWhileSyncOff", rxActionWhileSyncOff, 32);
+        mtkDiagSetProp(this, "MtkAwdlRxChannel", channel, 32);
+        mtkDiagSetProp(this, "MtkAwdlRxLastResult", static_cast<UInt32>(result), 32);
     }
     if (sample <= 8 || !(sample & (sample - 1))) {
-        IOLog("MTK AWDL: action RX candidates=%u submitted=%u rejected=%u channel=%u rssi=%d result=0x%x\n",
+        MTK_AWDL_LOGI("MTK AWDL: action RX candidates=%u submitted=%u rejected=%u channel=%u rssi=%d result=0x%x\n",
               rxActionCandidates, rxActionSubmitted, rxActionRejected, channel, rssi,
               static_cast<UInt32>(result));
     }
@@ -975,7 +982,7 @@ void MtkAWDLInterface::publishTimingPeer()
     char peerAddress[18];
     snprintf(peerAddress, sizeof(peerAddress), "%02x:%02x:%02x:%02x:%02x:%02x",
              timingPeer[0], timingPeer[1], timingPeer[2], timingPeer[3], timingPeer[4], timingPeer[5]);
-    setProperty("MtkAwdlTimingPeer", peerAddress);
+    mtkDiagSetProp(this, "MtkAwdlTimingPeer", peerAddress);
 }
 
 MtkAWDLInterface::PeerObservation &MtkAWDLInterface::recordPeer(
@@ -1065,15 +1072,15 @@ void MtkAWDLInterface::bindTimingPeer(const uint8_t *mac, uint64_t now)
     dataProbe = {};
     windowStatePublished = false;
     targetFrames = targetSchedules = 0;
-    setProperty("MtkAwdlAutoTimingPeer", true);
+    mtkDiagSetProp(this, "MtkAwdlAutoTimingPeer", true);
     publishTimingPeer();
     removeProperty("MtkAwdlWindowPeerSequence");
-    setProperty("MtkAwdlWindowRxSamples", UInt64(0), 32);
-    setProperty("MtkAwdlWindowRxMatches", UInt64(0), 32);
-    setProperty("MtkAwdlWindowSlotOffset", UInt64(0), 32);
-    setProperty("MtkAwdlDataPauses", UInt64(0), 32);
-    setProperty("MtkAwdlDataForcedResumes", UInt64(0), 32);
-    setProperty("MtkAwdlDataHeldBack", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowRxSamples", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowRxMatches", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowSlotOffset", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlDataPauses", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlDataForcedResumes", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlDataHeldBack", UInt64(0), 32);
     int homeIdx = -1;
     int crossIdx = -1;
     for (int i = 0; i < int(sizeof(observedPeers) / sizeof(observedPeers[0])); ++i) {
@@ -1100,8 +1107,8 @@ void MtkAWDLInterface::bindTimingPeer(const uint8_t *mac, uint64_t now)
         }
         noteSchedule(chosen.sync, chosen.lastScheduleUS, homeIdx >= 0);
     }
-    setProperty("MtkAwdlTargetFrames", targetFrames, 32);
-    setProperty("MtkAwdlTargetSchedules", targetSchedules, 32);
+    mtkDiagSetProp(this, "MtkAwdlTargetFrames", targetFrames, 32);
+    mtkDiagSetProp(this, "MtkAwdlTargetSchedules", targetSchedules, 32);
     publishWindowState(now);
 }
 
@@ -1158,7 +1165,7 @@ void MtkAWDLInterface::reviewPeers(uint64_t now)
                  nameMatched ? "matched" : name && *name ? "different-name" :
                  sameAddress ? "unnamed" : fresh ? "not-found" : "stale",
                  static_cast<unsigned long long>(age / 1000));
-        setProperty(key, text);
+        mtkDiagSetProp(this, key, text);
     }
 
     if (autoTimingAllowed() && !currentSessionPlan.hasOwner && latest && !queuedUnicastPeer() &&
@@ -1176,11 +1183,11 @@ void MtkAWDLInterface::reviewPeers(uint64_t now)
     targetFrames = matched->frames;
     targetSchedules = matched->schedules;
     noteSchedule(matched->sync, matched->lastScheduleUS);
-    setProperty("MtkAwdlPeerNameMatched", true);
-    setProperty("MtkAwdlNativePeerMatched", true);
-    setProperty("MtkAwdlTargetFrames", targetFrames, 32);
-    setProperty("MtkAwdlTargetSchedules", targetSchedules, 32);
-    setProperty("MtkAwdlTargetRxChannel", activeChannel, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerNameMatched", true);
+    mtkDiagSetProp(this, "MtkAwdlNativePeerMatched", true);
+    mtkDiagSetProp(this, "MtkAwdlTargetFrames", targetFrames, 32);
+    mtkDiagSetProp(this, "MtkAwdlTargetSchedules", targetSchedules, 32);
+    mtkDiagSetProp(this, "MtkAwdlTargetRxChannel", activeChannel, 32);
     publishTimingPeer();
 }
 
@@ -1244,8 +1251,8 @@ void MtkAWDLInterface::observePeerTiming(const uint8_t *frame, size_t length, ui
     }
     ++targetFrames;
     if (targetFrames <= 4 || !(targetFrames % 8)) {
-        setProperty("MtkAwdlTargetFrames", targetFrames, 32);
-        setProperty("MtkAwdlTargetRxChannel", channel, 32);
+        mtkDiagSetProp(this, "MtkAwdlTargetFrames", targetFrames, 32);
+        mtkDiagSetProp(this, "MtkAwdlTargetRxChannel", channel, 32);
     }
     if (!activeChannel || channel != activeChannel)
         return;
@@ -1254,7 +1261,7 @@ void MtkAWDLInterface::observePeerTiming(const uint8_t *frame, size_t length, ui
         return;
     ++targetSchedules;
     if (targetSchedules <= 4 || !(targetSchedules % 8))
-        setProperty("MtkAwdlTargetSchedules", targetSchedules, 32);
+        mtkDiagSetProp(this, "MtkAwdlTargetSchedules", targetSchedules, 32);
     noteSchedule(entry.sync, now);
 }
 
@@ -1283,7 +1290,7 @@ void MtkAWDLInterface::noteSchedule(const ItlAWDL::PeerSyncInfo &sync, uint64_t 
         size_t used = 0;
         for (const auto channel : sync.channels)
             used += snprintf(sequence + used, sizeof(sequence) - used, "%s%u", used ? "," : "", channel);
-        setProperty("MtkAwdlWindowPeerSequence", sequence);
+        mtkDiagSetProp(this, "MtkAwdlWindowPeerSequence", sequence);
     } else if (onHomeChannel && hadAnchor && into >= ItlAWDL::kPeerEdgeUS &&
                peerSchedule.eawUS - into >= ItlAWDL::kPeerEdgeUS) {
         const bool wasKnown = peerSchedule.known();
@@ -1296,23 +1303,23 @@ void MtkAWDLInterface::noteSchedule(const ItlAWDL::PeerSyncInfo &sync, uint64_t 
             windowEvidence.add(previousMatch);
     }
     if (reanchored || (onHomeChannel && (targetSchedules <= 8 || !(targetSchedules % 8)))) {
-        setProperty("MtkAwdlWindowRxSamples", UInt64(windowEvidence.samples), 32);
-        setProperty("MtkAwdlWindowRxMatches", windowEvidence.matches(), 32);
-        setProperty("MtkAwdlWindowChannelSlots", peerSchedule.presentEntries(), 32);
-        setProperty("MtkAwdlWindowSeqChanges", peerSchedule.sequenceChanges, 32);
-        setProperty("MtkAwdlWindowSeqPreserved", sequencesPreserved, 32);
-        setProperty("MtkAwdlWindowEpochs", scheduleEpochs, 32);
-        setProperty("MtkAwdlWindowGapReanchors", scheduleGaps, 32);
-        setProperty("MtkAwdlWindowPhaseReanchors", phaseReanchors, 32);
-        setProperty("MtkAwdlWindowOffsetRefutations", peerSchedule.refutations, 32);
-        setProperty("MtkAwdlWindowOffsetCalibrations", peerSchedule.calibrations, 32);
-        setProperty("MtkAwdlWindowSlotOffset", UInt64(peerSchedule.entryOffset()), 32);
-        setProperty("MtkAwdlWindowPeerAW", UInt64(sync.awCounter), 32);
-        setProperty("MtkAwdlWindowPeerDownTU", UInt64(sync.downCounterTU), 32);
-        setProperty("MtkAwdlWindowHostRxUS", now, 64);
+        mtkDiagSetProp(this, "MtkAwdlWindowRxSamples", UInt64(windowEvidence.samples), 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowRxMatches", windowEvidence.matches(), 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowChannelSlots", peerSchedule.presentEntries(), 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowSeqChanges", peerSchedule.sequenceChanges, 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowSeqPreserved", sequencesPreserved, 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowEpochs", scheduleEpochs, 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowGapReanchors", scheduleGaps, 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowPhaseReanchors", phaseReanchors, 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowOffsetRefutations", peerSchedule.refutations, 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowOffsetCalibrations", peerSchedule.calibrations, 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowSlotOffset", UInt64(peerSchedule.entryOffset()), 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowPeerAW", UInt64(sync.awCounter), 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowPeerDownTU", UInt64(sync.downCounterTU), 32);
+        mtkDiagSetProp(this, "MtkAwdlWindowHostRxUS", now, 64);
         char phase[20];
         snprintf(phase, sizeof(phase), "%d us", peerSchedule.phaseErrorUS);
-        setProperty("MtkAwdlWindowPhaseError", phase);
+        mtkDiagSetProp(this, "MtkAwdlWindowPhaseError", phase);
     }
 }
 
@@ -1345,8 +1352,8 @@ void MtkAWDLInterface::publishWindowState(uint64_t now)
     lastWindowState = reason;
     const char *labels[] = {"no schedule", "stale schedule", "no slots on this channel",
         "offset unresolved", "collecting samples", "low agreement", "window tracking", "window tracking"};
-    setProperty("MtkAwdlWindowState", labels[unsigned(reason)]);
-    IOLog("MTK AWDL: window state=%s agreement=%u/%u epochs=%u phaseReanchors=%u\n",
+    mtkDiagSetProp(this, "MtkAwdlWindowState", labels[unsigned(reason)]);
+    MTK_AWDL_LOGI("MTK AWDL: window state=%s agreement=%u/%u epochs=%u phaseReanchors=%u\n",
         labels[unsigned(reason)], windowEvidence.matches(), windowEvidence.samples,
         scheduleEpochs, phaseReanchors);
 }
@@ -1370,7 +1377,7 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
         const uint8_t next = allowed ? channel : 0;
         if (activeChannel != next) {
             activeChannel = next;
-            setProperty("MtkAwdlActiveChannel", next, 32);
+            mtkDiagSetProp(this, "MtkAwdlActiveChannel", next, 32);
             if (visiting && next) {
                 announcements = {};
                 dataPause = {};
@@ -1388,7 +1395,7 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
     const bool infraChanged = infraChannel != channel;
     if (infraChanged) {
         infraChannel = channel;
-        setProperty("MtkAwdlInfraChannel", channel, 32);
+        mtkDiagSetProp(this, "MtkAwdlInfraChannel", channel, 32);
     }
     const uint8_t next = allowed ? channel : 0;
     if (next == activeChannel && !infraChanged)
@@ -1407,14 +1414,14 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
         removeProperty(key);
     }
     nextPeerReviewUS = 0;
-    setProperty("MtkAwdlNativePeerMatched", false);
+    mtkDiagSetProp(this, "MtkAwdlNativePeerMatched", false);
     peerSchedule.reset();
     dataPause = {};
     dataProbe = {};
     targetFrames = targetSchedules = 0;
     windowEvidence = {};
     scheduleEpochs = scheduleGaps = phaseReanchors = sequencesPreserved = 0;
-    setProperty("MtkAwdlWindowSeqPreserved", sequencesPreserved, 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowSeqPreserved", sequencesPreserved, 32);
     memset(timingPeer, 0, sizeof(timingPeer));
     {
         int testPeer = 0;
@@ -1425,25 +1432,25 @@ void MtkAWDLInterface::refreshChannel(AirportItlwm *controller)
     }
     removeProperty("MtkAwdlTimingPeer");
     removeProperty("MtkAwdlAutoTimingPeer");
-    setProperty("MtkAwdlPeerNameMatched", false);
-    setProperty("MtkAwdlTargetFrames", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerNameMatched", false);
+    mtkDiagSetProp(this, "MtkAwdlTargetFrames", UInt64(0), 32);
     removeProperty("MtkAwdlTargetRxChannel");
     verifiedAnnouncementsQueued = 0;
     MtkAwdl::AnnouncementCompletions counts;
     if (controller->readAwdlAnnouncementCompletions(counts))
         peerFirmwareBaseline = counts.verifiedServiceSent;
     announcements = {};
-    setProperty("MtkAwdlActiveChannel", next, 32);
+    mtkDiagSetProp(this, "MtkAwdlActiveChannel", next, 32);
     removeProperty("MtkAwdlWindowPeerSequence");
-    setProperty("MtkAwdlWindowRxSamples", UInt64(0), 32);
-    setProperty("MtkAwdlWindowRxMatches", UInt64(0), 32);
-    setProperty("MtkAwdlWindowChannelSlots", UInt64(0), 32);
-    setProperty("MtkAwdlTargetSchedules", UInt64(0), 32);
-    setProperty("MtkAwdlWindowAirDropPTRQueued", UInt64(0), 32);
-    setProperty("MtkAwdlWindowAirDropPTRFirmwareSent", UInt64(0), 32);
-    setProperty("MtkAwdlWindowCompletionLastUS", UInt64(0), 32);
-    setProperty("MtkAwdlWindowCompletionMaxUS", UInt64(0), 32);
-    IOLog("MTK AWDL: associated primary channel=%u, AWDL transmit channel=%u\n", channel, next);
+    mtkDiagSetProp(this, "MtkAwdlWindowRxSamples", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowRxMatches", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowChannelSlots", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlTargetSchedules", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowAirDropPTRQueued", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowAirDropPTRFirmwareSent", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowCompletionLastUS", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowCompletionMaxUS", UInt64(0), 32);
+    MTK_AWDL_LOGI("MTK AWDL: associated primary channel=%u, AWDL transmit channel=%u\n", channel, next);
 }
 
 void MtkAWDLInterface::postAwEnd()
@@ -1455,7 +1462,7 @@ void MtkAWDLInterface::postAwEnd()
     event.endTsfBE = htonl(uint32_t(openAwEndUS));
     event.beacons = uint32_t(infraElapsedUS / 102400);
     openAwEndUS = 0;
-    setProperty("MtkAwdlAwEndPosted", ++awEndPosted, 32);
+    mtkDiagSetProp(this, "MtkAwdlAwEndPosted", ++awEndPosted, 32);
     postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_EXTENSIONS_END, &event, sizeof(event), true);
 }
 
@@ -1580,7 +1587,7 @@ void MtkAWDLInterface::dispatchAwWindow(OSObject *owner, IOTimerEventSource *sou
     event.startTsfBE = htonl(uint32_t(start));
     self->openAwEndUS = start + period;
     self->lastAwStartUS = start;
-    self->setProperty("MtkAwdlAwStartPosted", ++self->awStartPosted, 32);
+    mtkDiagSetProp(self, "MtkAwdlAwStartPosted", ++self->awStartPosted, 32);
     self->retain();
     self->lastAwPostUS = clockUS();
     self->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, &event, sizeof(event), true);
@@ -1677,7 +1684,7 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
         const auto delay = peerSchedule.usUntilPresentAw(nowUS, false, ItlAWDL::kPeerCrossChannelStaleUS);
         announcements.defer(true, nowUS, delay ? delay : 2000);
         if (++windowDeferred <= 4 || !(windowDeferred % 16))
-            setProperty("MtkAwdlWindowDeferred", windowDeferred, 32);
+            mtkDiagSetProp(this, "MtkAwdlWindowDeferred", windowDeferred, 32);
         IOLockUnlock(configurationLock);
         return;
     }
@@ -1764,7 +1771,7 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
             if (!awayMifTiming.sendNow) {
                 announcements.defer(true, nowUS, awayMifTiming.deferUS ? awayMifTiming.deferUS : 2000);
                 if (++awayDeferredMif <= 8 || !(awayDeferredMif % 16))
-                    setProperty("MtkAwdlAwayMifDeferred", awayDeferredMif, 32);
+                    mtkDiagSetProp(this, "MtkAwdlAwayMifDeferred", awayDeferredMif, 32);
                 IOLockUnlock(configurationLock);
                 return;
             }
@@ -1839,7 +1846,7 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
         !peerSchedule.inPresentAwStart(clockUS(), 4500, false, ItlAWDL::kPeerCrossChannelStaleUS)) {
         announcements.defer(true, nowUS, 2000);
         if (++lateWindowBuilds <= 4 || !(lateWindowBuilds % 8))
-            setProperty("MtkAwdlWindowHostLate", lateWindowBuilds, 32);
+            mtkDiagSetProp(this, "MtkAwdlWindowHostLate", lateWindowBuilds, 32);
         return;
     }
     if (!ready) {
@@ -1884,7 +1891,7 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
             char dg[64];
             snprintf(dg, sizeof(dg), "ch=%u class=%u slots=%u len=%zu",
                      slotCh, slotClass, slotCount, length);
-            setProperty("MtkAwdlTxTlv18", dg);
+            mtkDiagSetProp(this, "MtkAwdlTxTlv18", dg);
         }
         // Local diagnostic: snapshot first sync frame and first AirDrop MI frame
         // plus their TLV layout so the on-air wire format can be checked without
@@ -1910,12 +1917,12 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
             }
             if (!masterIndication) {
                 syncFrameDumped = true;
-                setProperty("MtkAwdlTxFrameSyncTlvs", ts);
-                setProperty("MtkAwdlTxFrameSync", hx);
+                mtkDiagSetProp(this, "MtkAwdlTxFrameSyncTlvs", ts);
+                mtkDiagSetProp(this, "MtkAwdlTxFrameSync", hx);
             } else {
                 miFrameDumped = true;
-                setProperty("MtkAwdlTxFrameMITlvs", ts);
-                setProperty("MtkAwdlTxFrameMI", hx);
+                mtkDiagSetProp(this, "MtkAwdlTxFrameMITlvs", ts);
+                mtkDiagSetProp(this, "MtkAwdlTxFrameMI", hx);
             }
         }
     }
@@ -1928,10 +1935,10 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
         if (awayMifTiming.rxReply) {
             visitRxReplyPendingUS = 0;
             if (++awayRxReplyMif <= 8 || !(awayRxReplyMif % 16))
-                setProperty("MtkAwdlAwayRxReplyMif", awayRxReplyMif, 32);
+                mtkDiagSetProp(this, "MtkAwdlAwayRxReplyMif", awayRxReplyMif, 32);
         } else if (awayMifTiming.aligned) {
             if (++awayAlignedMif <= 8 || !(awayAlignedMif % 16))
-                setProperty("MtkAwdlAwayAlignedMif", awayAlignedMif, 32);
+                mtkDiagSetProp(this, "MtkAwdlAwayAlignedMif", awayAlignedMif, 32);
         }
     }
     if (result == kIOReturnSuccess && visiting && timing.clock) {
@@ -1944,35 +1951,35 @@ void MtkAWDLInterface::sendAnnouncement(AirportItlwm *controller, uint64_t nowUS
         if (!advertisedElectionPublished || advertised.following != lastAdvertisedElection.following ||
             advertised.counter != lastAdvertisedElection.counter || advertised.hops != lastAdvertisedElection.hops ||
             memcmp(advertised.master, lastAdvertisedElection.master, sizeof(advertised.master))) {
-            setProperty("MtkAwdlFollowingMaster", advertised.following);
-            setProperty("MtkAwdlAdvertisedMetric", MtkAwdl::electionMetric, 32);
-            setProperty("MtkAwdlAdvertisedRlfc", advertised.counter, 32);
-            setProperty("MtkAwdlAdvertisedHopCount", advertised.hops, 32);
+            mtkDiagSetProp(this, "MtkAwdlFollowingMaster", advertised.following);
+            mtkDiagSetProp(this, "MtkAwdlAdvertisedMetric", MtkAwdl::electionMetric, 32);
+            mtkDiagSetProp(this, "MtkAwdlAdvertisedRlfc", advertised.counter, 32);
+            mtkDiagSetProp(this, "MtkAwdlAdvertisedHopCount", advertised.hops, 32);
             lastAdvertisedElection = advertised;
             advertisedElectionPublished = true;
         }
         serviceAnnouncementsQueued += advertisesService;
         serviceRecordsQueued += services.records;
         auto &sent = useMI ? miSent : psfSent;
-        setProperty(useMI ? "MtkAwdlMiSent" : "MtkAwdlPsfSent", ++sent, 32);
-        setProperty(useMI ? "MtkAwdlMiLastEnqueueUS" : "MtkAwdlPsfLastEnqueueUS", clockUS(), 64);
+        mtkDiagSetProp(this, useMI ? "MtkAwdlMiSent" : "MtkAwdlPsfSent", ++sent, 32);
+        mtkDiagSetProp(this, useMI ? "MtkAwdlMiLastEnqueueUS" : "MtkAwdlPsfLastEnqueueUS", clockUS(), 64);
         ++announcementSequence;
         if (verified)
-            setProperty("MtkAwdlWindowAirDropPTRQueued", ++verifiedAnnouncementsQueued, 32);
+            mtkDiagSetProp(this, "MtkAwdlWindowAirDropPTRQueued", ++verifiedAnnouncementsQueued, 32);
         else if (useMI && services.airDropPtrs &&
                  (++untimedServiceQueued <= 4 || !(untimedServiceQueued % 8)))
-            setProperty("MtkAwdlWindowUntimedPTRQueued", untimedServiceQueued, 32);
+            mtkDiagSetProp(this, "MtkAwdlWindowUntimedPTRQueued", untimedServiceQueued, 32);
     }
     if (attempt <= 4 || !(attempt % 8) ||
         (result == kIOReturnSuccess && advertisesService && serviceAnnouncementsQueued == 1)) {
-        setProperty("MtkAwdlTxAttempts", attempt, 32);
-        setProperty("MtkAwdlTxQueued", announcementsQueued, 32);
-        setProperty("MtkAwdlTxServiceQueued", serviceAnnouncementsQueued, 32);
-        setProperty("MtkAwdlTxServiceRecordsQueued", serviceRecordsQueued, 32);
-        setProperty("MtkAwdlTxLastResult", static_cast<UInt32>(result), 32);
+        mtkDiagSetProp(this, "MtkAwdlTxAttempts", attempt, 32);
+        mtkDiagSetProp(this, "MtkAwdlTxQueued", announcementsQueued, 32);
+        mtkDiagSetProp(this, "MtkAwdlTxServiceQueued", serviceAnnouncementsQueued, 32);
+        mtkDiagSetProp(this, "MtkAwdlTxServiceRecordsQueued", serviceRecordsQueued, 32);
+        mtkDiagSetProp(this, "MtkAwdlTxLastResult", static_cast<UInt32>(result), 32);
     }
     if (attempt <= 4 || !(attempt & (attempt - 1)))
-        IOLog("MTK AWDL: announcement channel=%u attempts=%u queued=%u serviceFrames=%u serviceTLVs=%u result=0x%x\n",
+        MTK_AWDL_LOGI("MTK AWDL: announcement channel=%u attempts=%u queued=%u serviceFrames=%u serviceTLVs=%u result=0x%x\n",
               activeChannel, attempt, announcementsQueued, serviceAnnouncementsQueued, serviceRecordsQueued,
               static_cast<UInt32>(result));
 }
@@ -2003,7 +2010,7 @@ void MtkAWDLInterface::publishLLWSetup(const MtkAwdl::AnnouncementCompletions &c
     snprintf(text, sizeof(text), "abi=%u get=%u set=%u enabled=%u reg=%u lastRegActive=%u",
         unsigned(llwParamsABI), snapshot.gets, snapshot.sets, unsigned(snapshot.enabled),
         snapshot.registrations, unsigned(snapshot.lastRegActive));
-    setProperty("MtkLLWSetup",text);
+    mtkDiagSetProp(this, "MtkLLWSetup",text);
     snprintf(text,sizeof(text),
         "txsAsk=%u txs=%u err=%u match=%u lateOrMismatch=%u expected=%u last=%u req7=%u resp7=%u del7=%u rxActive=0x%x "
         "askMs=%llu matchMs=%llu actionMs=%llu",
@@ -2011,13 +2018,13 @@ void MtkAWDLInterface::publishLLWSetup(const MtkAwdl::AnnouncementCompletions &c
         ba.req7,ba.resp7,ba.del7,unsigned(counts.peerBaRxActiveTidMask),
         static_cast<unsigned long long>(ba.requestedUS/1000),static_cast<unsigned long long>(ba.matchedUS/1000),
         static_cast<unsigned long long>(ba.actionUS/1000));
-    setProperty("MtkLLWNegotiation",text);
+    mtkDiagSetProp(this, "MtkLLWNegotiation",text);
     snprintf(text,sizeof(text),
         "state=%u run=%u cleanup=%u sent=%u token=%u ssn=%u accepted=%u rejected=%u status=%u timeout=%u active=%u "
         "win=%u delRx=%u delTx=%u actionOK=%u actionFail=%u agg=%u failed=%u lastError=0x%x",
         unsigned(b.state),unsigned(b.run),unsigned(b.cleanup),b.sent,unsigned(b.token),unsigned(b.ssn),b.accepted,b.rejected,unsigned(b.status),
         b.timeout,b.activated,unsigned(b.window),b.delRx,b.delTx,b.actionOK,b.actionFail,b.aggregated,b.failed,b.lastError);
-    setProperty("MtkLLWBa7",text);
+    mtkDiagSetProp(this, "MtkLLWBa7",text);
 }
 
 void MtkAWDLInterface::resetPeerControl()
@@ -2083,7 +2090,7 @@ void MtkAWDLInterface::servicePeerControl(AirportItlwm *controller,
             "live=%u pending=%u add=%u del=%u refused=%u cancelled=%u",
             peerCache.live, peerCache.depth, peerCache.adds, peerCache.removes,
             peerCache.refused, peerCache.cancelled);
-        setProperty("MtkAwdlPeerCache", text);
+        mtkDiagSetProp(this, "MtkAwdlPeerCache", text);
     }
     if (tx.dirty) {
         tx.dirty = false;
@@ -2092,7 +2099,7 @@ void MtkAWDLInterface::servicePeerControl(AirportItlwm *controller,
             "invalid=%u refused=%u failed=%u lastError=0x%x",
             tx.pending, tx.submitted, tx.ok, tx.noAck, tx.expired, tx.cancelled,
             tx.invalid, tx.refused, tx.failed, tx.lastError);
-        setProperty("MtkAwdlUnicastMI", text);
+        mtkDiagSetProp(this, "MtkAwdlUnicastMI", text);
     }
 }
 
@@ -2117,19 +2124,19 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
                     llw->tx, llw->txDrop, llwRadio, llwApple, llwTid7, llwSkipped,
                     counts.llwSent, counts.llwFailed, llwSnapRx, llwAppleRx, llwUnmatched,
                     llwHT, llw->rx, llw->rxDrop);
-                setProperty("MtkLLWAudio", stats);
+                mtkDiagSetProp(this, "MtkLLWAudio", stats);
                 const auto &r = llw->rejects;
                 snprintf(stats,sizeof(stats),
                     "total=%u detached=%u disabled=%u storage=%u full=%u shared=%u buffer=%u bounds=%u owner=%u type=%u ip=%u",
                     llw->txDrop,r.detached,r.disabled,r.storage,r.full,r.shared,r.buffer,r.bounds,r.owner,r.type,r.ip);
-                setProperty("MtkLLWRejects",stats);
+                mtkDiagSetProp(this, "MtkLLWRejects",stats);
                 const auto &d = llwAudit;
                 snprintf(stats,sizeof(stats),
                     "total=%u owner=%u stale=%u both=%u short=%u source=%u destination=%u build=%u hal=%u "
                     "lastHal=0x%x maxUs=%llu busy=%u notReady=%u flushed=%u detached=%u",
                     llwSkipped,d.owner,d.stale,d.both,d.shortFrame,d.source,d.destination,d.build,d.hal,
                     d.lastError,static_cast<unsigned long long>(d.maxSkipUS),d.busy,d.notReady,d.flushed,d.detached);
-                setProperty("MtkLLWSkips",stats);
+                mtkDiagSetProp(this, "MtkLLWSkips",stats);
                 llwPublishedEvents = events;
                 llwPublishedUS = now;
             }
@@ -2159,22 +2166,22 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
         serviceVisitPlan(controller);
     if (dataRxSeen != publishedDataRxSeen) {
         publishedDataRxSeen = dataRxSeen;
-        setProperty("MtkAwdlIPv6RadioRx", dataRxSeen, 32);
-        setProperty("MtkAwdlRxDataUnicast", dataRxUnicast, 32);
-        setProperty("MtkAwdlRxDataMulticast", dataRxMulticast, 32);
+        mtkDiagSetProp(this, "MtkAwdlIPv6RadioRx", dataRxSeen, 32);
+        mtkDiagSetProp(this, "MtkAwdlRxDataUnicast", dataRxUnicast, 32);
+        mtkDiagSetProp(this, "MtkAwdlRxDataMulticast", dataRxMulticast, 32);
     }
     if (dataRxDelivered != publishedDataRxDelivered) {
         publishedDataRxDelivered = dataRxDelivered;
-        setProperty("MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
+        mtkDiagSetProp(this, "MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
     }
     if (dataOffered != publishedDataOffered) {
         publishedDataOffered = dataOffered;
-        setProperty("MtkAwdlIPv6SkywalkAccepted", dataOffered, 32);
+        mtkDiagSetProp(this, "MtkAwdlIPv6SkywalkAccepted", dataOffered, 32);
     }
     if (dataTxQueued != publishedDataTxQueued) {
         publishedDataTxQueued = dataTxQueued;
-        setProperty("MtkAwdlIPv6RadioQueued", dataTxQueued, 32);
-        setProperty("MtkAwdlIPv6UnicastQueued", dataAckQueued, 32);
+        mtkDiagSetProp(this, "MtkAwdlIPv6RadioQueued", dataTxQueued, 32);
+        mtkDiagSetProp(this, "MtkAwdlIPv6UnicastQueued", dataAckQueued, 32);
     }
     if ((counts.sent == lastCompletions.sent && counts.failed == lastCompletions.failed &&
          counts.dataSent == lastCompletions.dataSent && counts.dataFailed == lastCompletions.dataFailed &&
@@ -2247,50 +2254,50 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
          counts.peerBaErrors == lastCompletions.peerBaErrors &&
          counts.peerBaLastError == lastCompletions.peerBaLastError))
         return;
-    setProperty("MtkAwdlTxFirmwareSent", counts.sent, 32);
-    setProperty("MtkAwdlTxFirmwareFailed", counts.failed, 32);
-    setProperty("MtkAwdlTxFirmwareServiceSent", counts.serviceSent, 32);
-    setProperty("MtkAwdlTxFirmwareServiceFailed", counts.serviceFailed, 32);
-    setProperty("MtkAwdlTxFirmwareLastStatus", counts.lastStatus, 32);
-    setProperty("MtkAwdlWindowAirDropPTRFirmwareSent", counts.verifiedServiceSent - peerFirmwareBaseline, 32);
-    setProperty("MtkAwdlWindowCompletionLastUS", counts.verifiedCompletionLastUS, 32);
-    setProperty("MtkAwdlWindowCompletionMaxUS", counts.verifiedCompletionMaxUS, 32);
-    setProperty("MtkAwdlIPv6FirmwareSent", counts.dataSent, 32);
-    setProperty("MtkAwdlIPv6UnicastFirmwareSent", counts.unicastReportedSent, 32);
-    setProperty("MtkAwdlIPv6UnicastFirmwareFailed", counts.unicastReportedFailed, 32);
-    setProperty("MtkAwdlIPv6UnicastLastStatus", counts.unicastLastFailStatus, 32);
-    setProperty("MtkAwdlPeerTxSampleRequests", counts.peerTxSampleRequests, 32);
-    setProperty("MtkAwdlPeerTxRawTxs", counts.peerTxStatus.raw, 32);
-    setProperty("MtkAwdlPeerTxRawLastWcid", counts.peerTxStatus.lastRawWcid, 32);
-    setProperty("MtkAwdlPeerTxRawLastPid", counts.peerTxStatus.lastRawPid, 32);
-    setProperty("MtkAwdlPeerAggTxSent", counts.peerAggTxSent, 32);
-    setProperty("MtkAwdlPeerAggTxFailed", counts.peerAggTxFailed, 32);
-    setProperty("MtkAwdlPeerAggTxAway", counts.peerAggTxAway, 32);
-    setProperty("MtkAwdlPeerAggTxHome", counts.peerAggTxHome, 32);
-    setProperty("MtkAwdlPeerNonAggTxSent", counts.peerNonAggTxSent, 32);
-    setProperty("MtkAwdlPeerNonAggTxFailed", counts.peerNonAggTxFailed, 32);
-    setProperty("MtkAwdlPeerAggLastStatus", counts.peerAggLastStatus, 32);
-    setProperty("MtkAwdlBgScanDeferred", counts.bgScanDeferred, 32);
-    setProperty("MtkAwdlBssHeReady", counts.bssHeReady);
-    setProperty("MtkAwdlPeerHeSeen", counts.peerHeSeen);
-    setProperty("MtkAwdlPeerHeActive", counts.peerHeActive);
-    setProperty("MtkAwdlPeerWtblProfile", counts.peerWtblProfile, 32);
-    setProperty("MtkAwdlPeerMaxBw", counts.peerMaxBw, 32);
-    setProperty("MtkAwdlPeerCapMask", counts.peerCapMask, 32);
-    setProperty("MtkAwdlPeerMatchingSco", counts.peerMatchingSco);
-    setProperty("MtkAwdlPeerTwoStage", counts.peerTwoStage);
-    setProperty("MtkAwdlPeerBssConnected", counts.peerBssConnected);
-    setProperty("MtkAwdlPeerApRole", counts.peerApRole);
-    setProperty("MtkAwdlPeerRaFixed", counts.peerRaFixed, 32);
-    setProperty("MtkAwdlPeerRaFixedStatus", UInt64(counts.peerRaFixedStatus), 64);
-    setProperty("MtkAwdlPeerTuneGeneration", counts.peerTuneGen, 32);
-    setProperty("MtkAwdlPeerBaRxRejectFilter", counts.peerBaRxRejectFilter, 32);
-    setProperty("MtkAwdlPeerBaRxRejectResponder", counts.peerBaRxRejectResponder, 32);
-    setProperty("MtkAwdlPeerBaRxAwayDeclines", counts.peerBaRxAwayDeclines, 32);
-    setProperty("MtkAwdlOffchanRxBa", counts.offchanRxBa);
-    setProperty("MtkAwdlOffchanNormalSwitch", counts.offchanNormalSwitch);
-    setProperty("MtkAwdlPeerReorderDrops", counts.peerReorderDrops, 32);
-    setProperty("MtkAwdlPeerReorderTimeouts", counts.peerReorderTimeouts, 32);
+    mtkDiagSetProp(this, "MtkAwdlTxFirmwareSent", counts.sent, 32);
+    mtkDiagSetProp(this, "MtkAwdlTxFirmwareFailed", counts.failed, 32);
+    mtkDiagSetProp(this, "MtkAwdlTxFirmwareServiceSent", counts.serviceSent, 32);
+    mtkDiagSetProp(this, "MtkAwdlTxFirmwareServiceFailed", counts.serviceFailed, 32);
+    mtkDiagSetProp(this, "MtkAwdlTxFirmwareLastStatus", counts.lastStatus, 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowAirDropPTRFirmwareSent", counts.verifiedServiceSent - peerFirmwareBaseline, 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowCompletionLastUS", counts.verifiedCompletionLastUS, 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowCompletionMaxUS", counts.verifiedCompletionMaxUS, 32);
+    mtkDiagSetProp(this, "MtkAwdlIPv6FirmwareSent", counts.dataSent, 32);
+    mtkDiagSetProp(this, "MtkAwdlIPv6UnicastFirmwareSent", counts.unicastReportedSent, 32);
+    mtkDiagSetProp(this, "MtkAwdlIPv6UnicastFirmwareFailed", counts.unicastReportedFailed, 32);
+    mtkDiagSetProp(this, "MtkAwdlIPv6UnicastLastStatus", counts.unicastLastFailStatus, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxSampleRequests", counts.peerTxSampleRequests, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxRawTxs", counts.peerTxStatus.raw, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxRawLastWcid", counts.peerTxStatus.lastRawWcid, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxRawLastPid", counts.peerTxStatus.lastRawPid, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerAggTxSent", counts.peerAggTxSent, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerAggTxFailed", counts.peerAggTxFailed, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerAggTxAway", counts.peerAggTxAway, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerAggTxHome", counts.peerAggTxHome, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerNonAggTxSent", counts.peerNonAggTxSent, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerNonAggTxFailed", counts.peerNonAggTxFailed, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerAggLastStatus", counts.peerAggLastStatus, 32);
+    mtkDiagSetProp(this, "MtkAwdlBgScanDeferred", counts.bgScanDeferred, 32);
+    mtkDiagSetProp(this, "MtkAwdlBssHeReady", counts.bssHeReady);
+    mtkDiagSetProp(this, "MtkAwdlPeerHeSeen", counts.peerHeSeen);
+    mtkDiagSetProp(this, "MtkAwdlPeerHeActive", counts.peerHeActive);
+    mtkDiagSetProp(this, "MtkAwdlPeerWtblProfile", counts.peerWtblProfile, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerMaxBw", counts.peerMaxBw, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerCapMask", counts.peerCapMask, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerMatchingSco", counts.peerMatchingSco);
+    mtkDiagSetProp(this, "MtkAwdlPeerTwoStage", counts.peerTwoStage);
+    mtkDiagSetProp(this, "MtkAwdlPeerBssConnected", counts.peerBssConnected);
+    mtkDiagSetProp(this, "MtkAwdlPeerApRole", counts.peerApRole);
+    mtkDiagSetProp(this, "MtkAwdlPeerRaFixed", counts.peerRaFixed, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerRaFixedStatus", UInt64(counts.peerRaFixedStatus), 64);
+    mtkDiagSetProp(this, "MtkAwdlPeerTuneGeneration", counts.peerTuneGen, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxRejectFilter", counts.peerBaRxRejectFilter, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxRejectResponder", counts.peerBaRxRejectResponder, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxAwayDeclines", counts.peerBaRxAwayDeclines, 32);
+    mtkDiagSetProp(this, "MtkAwdlOffchanRxBa", counts.offchanRxBa);
+    mtkDiagSetProp(this, "MtkAwdlOffchanNormalSwitch", counts.offchanNormalSwitch);
+    mtkDiagSetProp(this, "MtkAwdlPeerReorderDrops", counts.peerReorderDrops, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerReorderTimeouts", counts.peerReorderTimeouts, 32);
     {
         char rxBaSummary[192];
         const auto &d = counts.rxBaDiag;
@@ -2298,63 +2305,63 @@ void MtkAWDLInterface::publishCompletions(AirportItlwm *controller)
             "qos=%u nonqos=%u amsdu=%u bar=%u in=%u ooo=%u old=%u dup=%u to=%u sn=%u head=%u q=%u",
             d.rxQos, d.rxNonQos, d.rxAmsdu, d.rxBar, d.inOrder, d.outOfOrder,
             d.dropOld, d.dropDup, d.timeouts, unsigned(d.lastSn), unsigned(d.head), unsigned(d.queued));
-        setProperty("MtkAwdlRxBaStats", rxBaSummary);
+        mtkDiagSetProp(this, "MtkAwdlRxBaStats", rxBaSummary);
     }
     if (counts.baTrace.gen != lastCompletions.baTrace.gen || !lastCompletions.baTrace.gen)
-        setProperty("MtkAwdlBaTrace", counts.baTrace.text);
-    setProperty("MtkAwdlIPv6FirmwareFailed", counts.dataFailed, 32);
-    setProperty("MtkAwdlTxRateIdx", counts.txRateIdx, 32);
-    setProperty("MtkAwdlPeerWcid", counts.peerWcid, 32);
-    setProperty("MtkAwdlPeerWcidActive", counts.peerWcidActive);
-    setProperty("MtkAwdlPeerChannel", counts.peerChannel, 32);
-    setProperty("MtkAwdlPeerWcidErrors", counts.peerWcidErrors, 32);
-    setProperty("MtkAwdlPeerWcidEvicts", counts.peerWcidEvicts, 32);
+        mtkDiagSetProp(this, "MtkAwdlBaTrace", counts.baTrace.text);
+    mtkDiagSetProp(this, "MtkAwdlIPv6FirmwareFailed", counts.dataFailed, 32);
+    mtkDiagSetProp(this, "MtkAwdlTxRateIdx", counts.txRateIdx, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcid", counts.peerWcid, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidActive", counts.peerWcidActive);
+    mtkDiagSetProp(this, "MtkAwdlPeerChannel", counts.peerChannel, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidErrors", counts.peerWcidErrors, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidEvicts", counts.peerWcidEvicts, 32);
     {
         char peerMacStr[24];
         if (counts.peerWcidActive) {
             snprintf(peerMacStr, sizeof(peerMacStr), "%02x:%02x:%02x:%02x:%02x:%02x",
                      counts.peerMac[0], counts.peerMac[1], counts.peerMac[2],
                      counts.peerMac[3], counts.peerMac[4], counts.peerMac[5]);
-            setProperty("MtkAwdlPeerWcidMac", peerMacStr);
+            mtkDiagSetProp(this, "MtkAwdlPeerWcidMac", peerMacStr);
         } else {
-            setProperty("MtkAwdlPeerWcidMac", "none");
+            mtkDiagSetProp(this, "MtkAwdlPeerWcidMac", "none");
         }
     }
-    setProperty("MtkAwdlPeerWcidLastError", UInt64(counts.peerWcidLastError), 64);
-    setProperty("MtkAwdlPeerWcidFailStep", counts.peerWcidFailStep, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidLastError", UInt64(counts.peerWcidLastError), 64);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidFailStep", counts.peerWcidFailStep, 32);
     static const char *const baStates[] = {"idle", "requested", "active", "failed", "disabled"};
-    setProperty("MtkAwdlPeerBaState", baStates[unsigned(counts.peerBaState)]);
-    setProperty("MtkAwdlPeerBaWinSize", counts.peerBaWinSize, 32);
-    setProperty("MtkAwdlPeerTxAmsdu", counts.peerTxAmsdu);
-    setProperty("MtkAwdlPeerBaAmsdu", counts.peerBaAmsdu);
-    setProperty("MtkAwdlPeerBaReqSent", counts.peerBaReqSent, 32);
-    setProperty("MtkAwdlPeerBaReqAcked", counts.peerBaReqAcked, 32);
-    setProperty("MtkAwdlPeerBaReqFailed", counts.peerBaReqFailed, 32);
-    setProperty("MtkAwdlPeerBaRxAny", counts.peerBaRxAny, 32);
-    setProperty("MtkAwdlPeerBaRxRespSent", counts.peerBaRxRespSent, 32);
-    setProperty("MtkAwdlPeerBaRxRespAcked", counts.peerBaRxRespAcked, 32);
-    setProperty("MtkAwdlPeerBaRxRespFailed", counts.peerBaRxRespFailed, 32);
-    setProperty("MtkAwdlPeerBaRxReq", counts.peerBaRxReq, 32);
-    setProperty("MtkAwdlPeerTxSampleBw", counts.peerTxStatus.bw, 32);
-    setProperty("MtkAwdlPeerTxSampleRate", counts.peerTxStatus.rate, 32);
-    setProperty("MtkAwdlPeerTxBaErrorSamples", counts.peerTxStatus.baErrors, 32);
-    setProperty("MtkAwdlPeerTxAmpduSamples", counts.peerTxStatus.ampdu, 32);
-    setProperty("MtkAwdlPeerTxSamples", counts.peerTxStatus.samples, 32);
-    setProperty("MtkAwdlPeerFixedBa", counts.peerFixedBa);
-    setProperty("MtkAwdlPeerRxBaEnabled", counts.peerRxBaEnabled);
-    setProperty("MtkAwdlPeerBaRxTidMask", counts.peerBaRxTidMask, 32);
-    setProperty("MtkAwdlPeerBaRxActiveTidMask", counts.peerBaRxActiveTidMask, 32);
-    setProperty("MtkAwdlPeerBaRxReconfigs", counts.peerBaRxReconfigs, 32);
-    setProperty("MtkAwdlPeerBaRxOtherTid", counts.peerBaRxOtherTid, 32);
-    setProperty("MtkAwdlPeerBw", counts.peerBw, 32);
-    setProperty("MtkAwdlPeerBaRxRejected", counts.peerBaRxRejected, 32);
-    setProperty("MtkAwdlPeerBaRxLastStatus", counts.peerBaRxLastStatus, 32);
-    setProperty("MtkAwdlPeerBaRespOk", counts.peerBaRespOk, 32);
-    setProperty("MtkAwdlPeerBaDelba", counts.peerBaDelba, 32);
-    setProperty("MtkAwdlPeerBaErrors", counts.peerBaErrors, 32);
-    setProperty("MtkAwdlPeerBaLastError", UInt64(counts.peerBaLastError), 64);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaState", baStates[unsigned(counts.peerBaState)]);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaWinSize", counts.peerBaWinSize, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxAmsdu", counts.peerTxAmsdu);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaAmsdu", counts.peerBaAmsdu);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaReqSent", counts.peerBaReqSent, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaReqAcked", counts.peerBaReqAcked, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaReqFailed", counts.peerBaReqFailed, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxAny", counts.peerBaRxAny, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxRespSent", counts.peerBaRxRespSent, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxRespAcked", counts.peerBaRxRespAcked, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxRespFailed", counts.peerBaRxRespFailed, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxReq", counts.peerBaRxReq, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxSampleBw", counts.peerTxStatus.bw, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxSampleRate", counts.peerTxStatus.rate, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxBaErrorSamples", counts.peerTxStatus.baErrors, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxAmpduSamples", counts.peerTxStatus.ampdu, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxSamples", counts.peerTxStatus.samples, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerFixedBa", counts.peerFixedBa);
+    mtkDiagSetProp(this, "MtkAwdlPeerRxBaEnabled", counts.peerRxBaEnabled);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxTidMask", counts.peerBaRxTidMask, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxActiveTidMask", counts.peerBaRxActiveTidMask, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxReconfigs", counts.peerBaRxReconfigs, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxOtherTid", counts.peerBaRxOtherTid, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBw", counts.peerBw, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxRejected", counts.peerBaRxRejected, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxLastStatus", counts.peerBaRxLastStatus, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRespOk", counts.peerBaRespOk, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaDelba", counts.peerBaDelba, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaErrors", counts.peerBaErrors, 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaLastError", UInt64(counts.peerBaLastError), 64);
     if (!lastCompletions.serviceSent && counts.serviceSent)
-        IOLog("MTK AWDL: firmware reported first service announcement sent\n");
+        MTK_AWDL_LOGI("MTK AWDL: firmware reported first service announcement sent\n");
     lastCompletions = counts;
 }
 
@@ -2369,7 +2376,7 @@ void MtkAWDLInterface::syncHardwareMac(AirportItlwm *controller)
         if (hardwareMacActive && controller->setAwdlMacAddress(nullptr, false) == kIOReturnSuccess) {
             hardwareMacActive = false;
             appliedHardwareMac = 0;
-            setProperty("MtkAwdlDevActive", false);
+            mtkDiagSetProp(this, "MtkAwdlDevActive", false);
         }
         return;
     }
@@ -2379,14 +2386,14 @@ void MtkAWDLInterface::syncHardwareMac(AirportItlwm *controller)
     uint8_t mac[6];
     memcpy(mac, &want, sizeof(mac));
     const IOReturn result = controller->setAwdlMacAddress(mac, true);
-    setProperty("MtkAwdlDevUpdateResult", static_cast<UInt32>(result), 32);
+    mtkDiagSetProp(this, "MtkAwdlDevUpdateResult", static_cast<UInt32>(result), 32);
     if (result == kIOReturnSuccess) {
         appliedHardwareMac = want;
         hardwareMacActive = true;
     } else {
         hardwareMacActive = false;
     }
-    setProperty("MtkAwdlDevActive", hardwareMacActive);
+    mtkDiagSetProp(this, "MtkAwdlDevActive", hardwareMacActive);
 }
 
 MtkAwdl::MacRadioProfile MtkAWDLInterface::buildRadioProfile() const
@@ -2451,14 +2458,14 @@ void MtkAWDLInterface::updateSessionState(const MtkAwdl::MacRadioProfile &radio,
              unsigned(radio.homeChannel), unsigned(radio.homeWidthMhz),
              MtkAwdl::radioBandName(radio.band()), unsigned(radio.homeAllowed),
              unsigned(policy.allowOffchanVisits), unsigned(social5G), ownerBuf);
-    setProperty("MtkAwdlSessionState", state);
+    mtkDiagSetProp(this, "MtkAwdlSessionState", state);
     if (modeChanged) {
         const char *tag = policy.mode == MtkAwdl::SessionMode::HomeSession ? "HOME" :
             policy.mode == MtkAwdl::SessionMode::OffChannelSession ? "AWAY" :
             policy.mode == MtkAwdl::SessionMode::HomeOnly ? "ONLY" : "DISC";
         sessionTrace.log(now, tag, policy.activeChannel, policy.activeWidthMhz,
                          unsigned(plan.allowHomeData));
-        setProperty("MtkAwdlSessionTrace", sessionTrace.text);
+        mtkDiagSetProp(this, "MtkAwdlSessionTrace", sessionTrace.text);
     }
 }
 
@@ -2490,7 +2497,7 @@ void MtkAWDLInterface::publishAwayProbeState()
              unsigned(awayProbe.targetChannel), peerBuf,
              awayProbe.visitsObserved, awayProbe.probesStarted,
              awayProbe.probesConfirmedAway, awayProbe.probesFellBackHome);
-    setProperty("MtkAwdlAwayProbe", buf);
+    mtkDiagSetProp(this, "MtkAwdlAwayProbe", buf);
 }
 
 void MtkAWDLInterface::noteHomePreempt(uint8_t source, const uint8_t *mac, uint64_t ageUS,
@@ -2532,7 +2539,7 @@ void MtkAWDLInterface::noteHomePreempt(uint8_t source, const uint8_t *mac, uint6
                  homeLockEpisodes, homeLockByAck, homeLockByRx, homeLockByTxq,
                  srcName, static_cast<unsigned long long>(ageUS / 1000), unsigned(awayCh));
     }
-    setProperty("MtkAwdlHomeLockDiag", buf);
+    mtkDiagSetProp(this, "MtkAwdlHomeLockDiag", buf);
 }
 
 void MtkAWDLInterface::submitVisitPlan(AirportItlwm *controller, const uint8_t *slots, bool boost, uint64_t now)
@@ -2750,7 +2757,7 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
             txEnabled = true;
             if (!forceSyncPublished) {
                 forceSyncPublished = true;
-                setProperty("MtkAwdlForceSync", true);
+                mtkDiagSetProp(this, "MtkAwdlForceSync", true);
             }
         }
     }
@@ -2768,16 +2775,16 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
         for (auto *q : queues)
             if (q)
                 q->enable();
-        setProperty("MtkAwdlIPv6Enabled", true);
-        setProperty("MtkAwdlAutoIPv6", true);
-        setProperty("MtkAwdlQueuesEnabled", true);
+        mtkDiagSetProp(this, "MtkAwdlIPv6Enabled", true);
+        mtkDiagSetProp(this, "MtkAwdlAutoIPv6", true);
+        mtkDiagSetProp(this, "MtkAwdlQueuesEnabled", true);
         setRunningState(true);
         reportLinkStatus(3, 0x80);
         (void)itlReportLinkQuality(this, 100);
         (void)itlReportDataBandwidths(this, 300000000ULL, 300000000ULL, 150000000ULL, 150000000ULL);
         if (queues[0])
             (void)itlTxRequestDequeue(queues[0], nullptr, 1);
-        IOLog("MTK AWDL: enabled Skywalk queues and IPv6 data plane on channel=%u\n", activeChannel);
+        MTK_AWDL_LOGI("MTK AWDL: enabled Skywalk queues and IPv6 data plane on channel=%u\n", activeChannel);
     } else if (!want && ipv6Enabled) {
         ipv6Enabled = false;
         txQueueBackpressured = false;
@@ -2800,11 +2807,11 @@ void MtkAWDLInterface::syncIPv6State(AirportItlwm *controller)
         reportLinkStatus(1, 0);
         (void)itlReportLinkQuality(this, 0);
         setRunningState(false);
-        setProperty("MtkAwdlDataLinkDowns", ++dataLinkDowns, 32);
-        setProperty("MtkAwdlDataLinkDownReason", enabled ? "radio unavailable" : "sync disabled");
-        IOLog("MTK AWDL: IPv6 link down channel=%u sync=%u\n", activeChannel, enabled);
-        setProperty("MtkAwdlIPv6Enabled", false);
-        setProperty("MtkAwdlQueuesEnabled", false);
+        mtkDiagSetProp(this, "MtkAwdlDataLinkDowns", ++dataLinkDowns, 32);
+        mtkDiagSetProp(this, "MtkAwdlDataLinkDownReason", enabled ? "radio unavailable" : "sync disabled");
+        MTK_AWDL_LOGI("MTK AWDL: IPv6 link down channel=%u sync=%u\n", activeChannel, enabled);
+        mtkDiagSetProp(this, "MtkAwdlIPv6Enabled", false);
+        mtkDiagSetProp(this, "MtkAwdlQueuesEnabled", false);
     }
 }
 
@@ -2827,8 +2834,8 @@ IOReturn MtkAWDLInterface::enableIPv6(AirportItlwm *controller)
     for (auto *q : queues)
         if (q)
             q->enable();
-    setProperty("MtkAwdlIPv6Enabled", true);
-    setProperty("MtkAwdlQueuesEnabled", true);
+    mtkDiagSetProp(this, "MtkAwdlIPv6Enabled", true);
+    mtkDiagSetProp(this, "MtkAwdlQueuesEnabled", true);
     setRunningState(true);
     reportLinkStatus(3, 0x80);
     (void)itlReportLinkQuality(this, 100);
@@ -2854,11 +2861,11 @@ void MtkAWDLInterface::syncInterfaceDataStats(uint64_t nowUS)
     const uint64_t rxMcast = dataRxMulticast;
     if (txQueueStalls != publishedTxQueueStalls) {
         publishedTxQueueStalls = txQueueStalls;
-        setProperty("MtkAwdlTxQueueStalls", publishedTxQueueStalls, 32);
+        mtkDiagSetProp(this, "MtkAwdlTxQueueStalls", publishedTxQueueStalls, 32);
     }
     if (txQueueWakeups != publishedTxQueueWakeups) {
         publishedTxQueueWakeups = txQueueWakeups;
-        setProperty("MtkAwdlTxQueueWakeups", publishedTxQueueWakeups, 32);
+        mtkDiagSetProp(this, "MtkAwdlTxQueueWakeups", publishedTxQueueWakeups, 32);
     }
     if (txUcast == reportedTxUnicast && txMcast == reportedTxMulticast &&
         rxUcast == reportedRxUnicast && rxMcast == reportedRxMulticast)
@@ -2944,13 +2951,13 @@ void MtkAWDLInterface::syncNeighbors(uint64_t nowUS)
     nextNdpSyncUS = ipv6Enabled ? nowUS + 1000000ULL : UINT64_MAX;
     neighbors.updateDesiredState(ipv6Enabled, nowUS * 1000ULL, macs, count, dataPeers);
     const auto st = neighbors.snapshotStats();
-    setProperty("MtkAwdlNdpEnabled", st.enabled);
-    setProperty("MtkAwdlNdpRouteOwned", st.routeOwned);
-    setProperty("MtkAwdlNdpNeighbors", st.activeNeighbors, 32);
-    setProperty("MtkAwdlNdpRouteAdds", st.routeAdds, 32);
-    setProperty("MtkAwdlNdpNeighborAdds", st.neighborAdds, 32);
-    setProperty("MtkAwdlNdpReasserts", st.reasserts, 32);
-    setProperty("MtkAwdlNdpErrors", st.errors, 32);
+    mtkDiagSetProp(this, "MtkAwdlNdpEnabled", st.enabled);
+    mtkDiagSetProp(this, "MtkAwdlNdpRouteOwned", st.routeOwned);
+    mtkDiagSetProp(this, "MtkAwdlNdpNeighbors", st.activeNeighbors, 32);
+    mtkDiagSetProp(this, "MtkAwdlNdpRouteAdds", st.routeAdds, 32);
+    mtkDiagSetProp(this, "MtkAwdlNdpNeighborAdds", st.neighborAdds, 32);
+    mtkDiagSetProp(this, "MtkAwdlNdpReasserts", st.reasserts, 32);
+    mtkDiagSetProp(this, "MtkAwdlNdpErrors", st.errors, 32);
 }
 
 UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQueue *,
@@ -2991,7 +2998,7 @@ UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
     if (accepted) {
         self->dataOffered += accepted;
         if (self->dataOffered <= 4 || (self->dataOffered / 64 != (self->dataOffered - accepted) / 64))
-            self->setProperty("MtkAwdlIPv6SkywalkAccepted", self->dataOffered, 32);
+            mtkDiagSetProp(self, "MtkAwdlIPv6SkywalkAccepted", self->dataOffered, 32);
         // When the 1 us dataPump timer is available, return from acceptTransmit()
         // immediately so dataPumpFired() can call drainDataCompletions() and
         // release Skywalk txPool packets BEFORE serviceData() runs HAL/DMA TX.
@@ -3011,7 +3018,7 @@ UInt32 MtkAWDLInterface::acceptTransmit(OSObject *owner, IOSkywalkTxSubmissionQu
             ++self->txQueueStalls;
             if (self->txQueueStalls <= 8 || !(self->txQueueStalls % 32)) {
                 self->publishedTxQueueStalls = self->txQueueStalls;
-                self->setProperty("MtkAwdlTxQueueStalls", self->txQueueStalls, 32);
+                mtkDiagSetProp(self, "MtkAwdlTxQueueStalls", self->txQueueStalls, 32);
             }
         }
         self->scheduleDataPump();
@@ -3030,7 +3037,7 @@ void MtkAWDLInterface::resumeTxQueueIfNeeded()
         ++txQueueWakeups;
         if (txQueueWakeups <= 8 || !(txQueueWakeups % 32)) {
             publishedTxQueueWakeups = txQueueWakeups;
-            setProperty("MtkAwdlTxQueueWakeups", txQueueWakeups, 32);
+            mtkDiagSetProp(this, "MtkAwdlTxQueueWakeups", txQueueWakeups, 32);
         }
     } else {
         txQueueBackpressured = true;
@@ -3100,7 +3107,7 @@ void MtkAWDLInterface::drainDataCompletions()
             memmove(dataDone + count, dataDone, dataDoneCount * sizeof(*dataDone));
             memcpy(dataDone, completed, count * sizeof(*dataDone));
             dataDoneCount += count;
-            setProperty("MtkAwdlIPv6SkywalkCompletionError", uint32_t(result), 32);
+            mtkDiagSetProp(this, "MtkAwdlIPv6SkywalkCompletionError", uint32_t(result), 32);
             break;
         }
     }
@@ -3211,7 +3218,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             }
             if (!target) return false;
             if (!head.heldForChannel)
-                setProperty("MtkAwdlOffchanTxHeld", ++offchanTxHeld, 32);
+                mtkDiagSetProp(this, "MtkAwdlOffchanTxHeld", ++offchanTxHeld, 32);
             head.heldForChannel = target;
             if (urgentChannel != target || urgentUntil != head.queuedUS + MtkAwdl::peerTxHoldUS) {
                 urgentChannel = target;
@@ -3261,7 +3268,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
         if (decision.action != MtkAwdl::TxGateAction::HoldForChannel || !decision.targetChannel)
             return false;
         if (!head.heldForChannel)
-            setProperty("MtkAwdlOffchanTxHeld", ++offchanTxHeld, 32);
+            mtkDiagSetProp(this, "MtkAwdlOffchanTxHeld", ++offchanTxHeld, 32);
         head.heldForChannel = decision.targetChannel;
         if (decision.targetChannel != infraChannel &&
             (urgentChannel != decision.targetChannel ||
@@ -3354,16 +3361,16 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
     const int pauseEdge = dataPause.step(wantPause, now, homePause.limitUS);
     if (pauseEdge > 0 && homePause.sparse) {
         if (++sparseHomePauses <= 8 || !(sparseHomePauses % 16))
-            setProperty("MtkAwdlSparseHomePauses", sparseHomePauses, 32);
+            mtkDiagSetProp(this, "MtkAwdlSparseHomePauses", sparseHomePauses, 32);
     }
     if (pauseEdge != 0 && (dataPause.pauses <= 8 || !(dataPause.pauses % 16) || dataPause.forcedResumes)) {
-        setProperty("MtkAwdlDataPauses", dataPause.pauses, 32);
-        setProperty("MtkAwdlDataForcedResumes", dataPause.forcedResumes, 32);
+        mtkDiagSetProp(this, "MtkAwdlDataPauses", dataPause.pauses, 32);
+        mtkDiagSetProp(this, "MtkAwdlDataForcedResumes", dataPause.forcedResumes, 32);
     }
     if (dataPause.paused) {
         ++dataPause.framesHeldBack;
         if (dataPause.framesHeldBack <= 8 || !(dataPause.framesHeldBack % 64))
-            setProperty("MtkAwdlDataHeldBack", dataPause.framesHeldBack, 32);
+            mtkDiagSetProp(this, "MtkAwdlDataHeldBack", dataPause.framesHeldBack, 32);
         return;
     }
     // A timed-out schedule can still predict "away" here. Let the bounded
@@ -3484,7 +3491,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
                 ethernet[2] == 0x00 && ethernet[3] == 0x00 && ethernet[4] == 0x00 && ethernet[5] == 0xfb)
                 ++offchanMdnsToggle;
             if (matchedHold)
-                setProperty("MtkAwdlOffchanTxFlushed", ++offchanTxFlushed, 32);
+                mtkDiagSetProp(this, "MtkAwdlOffchanTxFlushed", ++offchanTxFlushed, 32);
             if (visiting && activeChannel && !group &&
                 (matchedHold || heldVisit.matches(ethernet, activeChannel))) {
                 // Keep a 300 ms post-flush handoff bridge so serviceVisitPlan() does not
@@ -3498,7 +3505,7 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             if (clearedEct1) {
                 ++dataEct1Cleared;
                 if (dataEct1Cleared <= 16 || !(dataEct1Cleared % 16))
-                    setProperty("MtkAwdlEct1Cleared", dataEct1Cleared, 32);
+                    mtkDiagSetProp(this, "MtkAwdlEct1Cleared", dataEct1Cleared, 32);
             }
             if (probing)
                 dataProbe.lastTxUS = now;
@@ -3515,12 +3522,12 @@ void MtkAWDLInterface::serviceData(AirportItlwm *controller, uint64_t now)
             ++inFlight;
             dataAckQueued += !group;
             if (dataTxQueued <= 8 || !(dataTxQueued % 64)) {
-                setProperty("MtkAwdlIPv6RadioQueued", dataTxQueued, 32);
-                setProperty("MtkAwdlIPv6UnicastQueued", dataAckQueued, 32);
+                mtkDiagSetProp(this, "MtkAwdlIPv6RadioQueued", dataTxQueued, 32);
+                mtkDiagSetProp(this, "MtkAwdlIPv6UnicastQueued", dataAckQueued, 32);
             }
         } else {
             ++dataRejected;
-            setProperty("MtkAwdlIPv6TxRejected", dataRejected, 32);
+            mtkDiagSetProp(this, "MtkAwdlIPv6TxRejected", dataRejected, 32);
         }
         if (slot.lowLatency) {
             --llwQueued;
@@ -3552,9 +3559,9 @@ void MtkAWDLInterface::flushRxBatch()
         for (unsigned i = 0; i < count; ++i)
             dataRxDeliveredUnicast += rxBatchUnicast[i];
         if (prev == 0)
-            IOLog("MTK AWDL: first IPv6 packet delivered to awdl0 (batch=%u)\n", count);
+            MTK_AWDL_LOGI("MTK AWDL: first IPv6 packet delivered to awdl0 (batch=%u)\n", count);
         if (dataRxDelivered <= 8 || (dataRxDelivered / 512 != prev / 512))
-            setProperty("MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
+            mtkDiagSetProp(this, "MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
         return;
     }
     unsigned delivered = 0;
@@ -3577,11 +3584,11 @@ void MtkAWDLInterface::flushRxBatch()
         const uint32_t prev = dataRxDelivered;
         dataRxDelivered += delivered;
         if (dataRxDelivered <= 8 || (dataRxDelivered / 512 != prev / 512))
-            setProperty("MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
+            mtkDiagSetProp(this, "MtkAwdlIPv6SkywalkDelivered", dataRxDelivered, 32);
     }
     if (delivered < count) {
-        setProperty("MtkAwdlIPv6RxError", uint32_t(result), 32);
-        setProperty("MtkAwdlRxErrorStage", "enq");
+        mtkDiagSetProp(this, "MtkAwdlIPv6RxError", uint32_t(result), 32);
+        mtkDiagSetProp(this, "MtkAwdlRxErrorStage", "enq");
     }
 }
 
@@ -3611,9 +3618,9 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, ui
     else
         ++dataRxUnicast;
     if (seen <= 8 || !(seen % 64)) {
-        setProperty("MtkAwdlIPv6RadioRx", seen, 32);
-        setProperty("MtkAwdlRxDataUnicast", dataRxUnicast, 32);
-        setProperty("MtkAwdlRxDataMulticast", dataRxMulticast, 32);
+        mtkDiagSetProp(this, "MtkAwdlIPv6RadioRx", seen, 32);
+        mtkDiagSetProp(this, "MtkAwdlRxDataUnicast", dataRxUnicast, 32);
+        mtkDiagSetProp(this, "MtkAwdlRxDataMulticast", dataRxMulticast, 32);
     }
     const bool validRxChannel = channel && (channel == activeChannel || channel == infraChannel ||
         (lastCompletions.offchan && MtkAwdl::visitSocialChannel(channel, lastCompletions.offchan2g)));
@@ -3638,7 +3645,7 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, ui
     }
     if (!ordinary && !(parsed && lowLatency && MtkAwdl::llwTraffic(view.ip.bytes, view.ip.length))) {
         if (++dataRxParseFail <= 8 || !(dataRxParseFail % 64))
-            setProperty("MtkAwdlRxDataParseFail", dataRxParseFail, 32);
+            mtkDiagSetProp(this, "MtkAwdlRxDataParseFail", dataRxParseFail, 32);
         return;
     }
     const auto *destination = view.destination;
@@ -3721,8 +3728,8 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, ui
     ItlSkywalkPacketView *packet = nullptr;
     IOReturn result = pool->allocatePacket(1, &packet, 1);
     if (result != kIOReturnSuccess || !packet) {
-        setProperty("MtkAwdlIPv6RxError", uint32_t(result), 32);
-        setProperty("MtkAwdlRxErrorStage", "alloc");
+        mtkDiagSetProp(this, "MtkAwdlIPv6RxError", uint32_t(result), 32);
+        mtkDiagSetProp(this, "MtkAwdlRxErrorStage", "alloc");
         return;
     }
 
@@ -3757,8 +3764,8 @@ void MtkAWDLInterface::observeData(mbuf_t mbuf, uint32_t channel, bool batch, ui
         packet->completeWithQueue(queues[2], 0, 0);
     }
     pool->deallocatePacket(packet);
-    setProperty("MtkAwdlIPv6RxError", uint32_t(result), 32);
-    setProperty("MtkAwdlRxErrorStage", errorStage);
+    mtkDiagSetProp(this, "MtkAwdlIPv6RxError", uint32_t(result), 32);
+    mtkDiagSetProp(this, "MtkAwdlRxErrorStage", errorStage);
 }
 
 UInt32 MtkAWDLInterface::deferReceive(OSObject *, IOSkywalkRxSubmissionQueue *,
@@ -3814,7 +3821,7 @@ void MtkAWDLInterface::releaseNetwork()
             self->queues[0]->disable();
             self->drainDataCompletions();
             if (self->dataDoneCount)
-                self->setProperty("MtkAwdlIPv6SkywalkPendingAtStop", self->dataDoneCount, 32);
+                mtkDiagSetProp(self, "MtkAwdlIPv6SkywalkPendingAtStop", self->dataDoneCount, 32);
             return kIOReturnSuccess;
         }, this);
         IOFree(dataFrames, sizeof(DataFrame) * dataCapacity);
@@ -3867,9 +3874,9 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         return kIOReturnBadArgument;
 
     auto stage = [this, controller](const char *name) {
-        setProperty("MtkAwdlStage", name);
-        controller->setProperty("MtkAwdlStage", name);
-        IOLog("MTK AWDL: %s\n", name);
+        mtkDiagSetProp(this, "MtkAwdlStage", name);
+        mtkDiagSetProp(controller, "MtkAwdlStage", name);
+        MTK_AWDL_LOGI("MTK AWDL: %s\n", name);
     };
     auto fail = [this, controller](IOReturn error) {
         stop(controller);
@@ -3883,68 +3890,68 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 
     if (testPeer.hostname[0])
-        setProperty("MtkAwdlPeerNameMatched", false);
+        mtkDiagSetProp(this, "MtkAwdlPeerNameMatched", false);
     else
         publishTimingPeer();
-    setProperty("MtkAwdlNativePeerMatched", false);
-    setProperty("MtkAwdlTargetFrames", UInt64(0), 32);
-    setProperty("MtkAwdlTargetSchedules", UInt64(0), 32);
-    setProperty("MtkAwdlMIServiceRecordStatus", "waiting for native template");
-    setProperty("MtkAwdlInfraChannel", UInt64(0), 32);
-    setProperty("MtkAwdlActiveChannel", UInt64(0), 32);
-    setProperty("MtkAwdlRadioSyncActive", false);
-    setProperty("MtkAwdlNativeKeepalives", UInt64(0), 32);
-    setProperty("MtkAwdlAdvertisedSocialChannel", UInt64(0), 32);
-    setProperty("MtkAwdlSyncEnableCalls", UInt64(0), 32);
-    setProperty("MtkAwdlMIRequests", UInt64(0), 32);
-    setProperty("MtkAwdlMIAccepted", UInt64(0), 32);
-    setProperty("MtkAwdlMIServicesReceived", UInt64(0), 64);
-    setProperty("MtkAwdlWindowSeqPreserved", UInt64(0), 32);
-    setProperty("MtkAwdlIPv6UnicastFirmwareFailed", UInt64(0), 32);
-    setProperty("MtkAwdlPeerWcid", UInt64(0), 32);
-    setProperty("MtkAwdlPeerWcidActive", false);
-    setProperty("MtkAwdlPeerWcidErrors", UInt64(0), 32);
-    setProperty("MtkAwdlPeerWcidEvicts", UInt64(0), 32);
-    setProperty("MtkAwdlPeerWcidMac", "none");
-    setProperty("MtkAwdlPeerWcidLastError", UInt64(0), 64);
-    setProperty("MtkAwdlPeerWcidFailStep", UInt64(0), 32);
-    setProperty("MtkAwdlPeerAggTxSent", UInt64(0), 32);
-    setProperty("MtkAwdlPeerAggTxFailed", UInt64(0), 32);
-    setProperty("MtkAwdlPeerAggLastStatus", UInt64(0), 32);
-    setProperty("MtkAwdlBgScanDeferred", UInt64(0), 32);
-    setProperty("MtkAwdlPeerWtblProfile", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxRejectFilter", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxRejectResponder", UInt64(0), 32);
-    setProperty("MtkAwdlPsfSent", UInt64(0), 32);
-    setProperty("MtkAwdlMiSent", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxRawTxs", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxRawLastWcid", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxRawLastPid", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaState", "idle");
-    setProperty("MtkAwdlPeerBaWinSize", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaReqSent", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaReqAcked", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaReqFailed", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxAny", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxRespSent", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxReq", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxSampleBw", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxSampleRate", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxBaErrorSamples", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxAmpduSamples", UInt64(0), 32);
-    setProperty("MtkAwdlPeerTxSamples", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBw", UInt64(20), 32);
-    setProperty("MtkAwdlPeerBaRxRejected", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRxLastStatus", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaRespOk", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaDelba", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaErrors", UInt64(0), 32);
-    setProperty("MtkAwdlPeerBaLastError", UInt64(0), 64);
-    setProperty("MtkAwdlTxFirmwareSent", UInt64(0), 32);
-    setProperty("MtkAwdlTxFirmwareFailed", UInt64(0), 32);
-    setProperty("MtkAwdlTxFirmwareServiceSent", UInt64(0), 32);
-    setProperty("MtkAwdlTxFirmwareServiceFailed", UInt64(0), 32);
-    setProperty("MtkAwdlWindowAirDropPTRFirmwareSent", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlNativePeerMatched", false);
+    mtkDiagSetProp(this, "MtkAwdlTargetFrames", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlTargetSchedules", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlMIServiceRecordStatus", "waiting for native template");
+    mtkDiagSetProp(this, "MtkAwdlInfraChannel", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlActiveChannel", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlRadioSyncActive", false);
+    mtkDiagSetProp(this, "MtkAwdlNativeKeepalives", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlAdvertisedSocialChannel", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlSyncEnableCalls", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlMIRequests", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlMIAccepted", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlMIServicesReceived", UInt64(0), 64);
+    mtkDiagSetProp(this, "MtkAwdlWindowSeqPreserved", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlIPv6UnicastFirmwareFailed", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcid", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidActive", false);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidErrors", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidEvicts", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidMac", "none");
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidLastError", UInt64(0), 64);
+    mtkDiagSetProp(this, "MtkAwdlPeerWcidFailStep", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerAggTxSent", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerAggTxFailed", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerAggLastStatus", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlBgScanDeferred", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerWtblProfile", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxRejectFilter", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxRejectResponder", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPsfSent", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlMiSent", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxRawTxs", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxRawLastWcid", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxRawLastPid", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaState", "idle");
+    mtkDiagSetProp(this, "MtkAwdlPeerBaWinSize", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaReqSent", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaReqAcked", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaReqFailed", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxAny", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxRespSent", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxReq", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxSampleBw", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxSampleRate", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxBaErrorSamples", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxAmpduSamples", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerTxSamples", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBw", UInt64(20), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxRejected", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRxLastStatus", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaRespOk", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaDelba", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaErrors", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlPeerBaLastError", UInt64(0), 64);
+    mtkDiagSetProp(this, "MtkAwdlTxFirmwareSent", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlTxFirmwareFailed", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlTxFirmwareServiceSent", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlTxFirmwareServiceFailed", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlWindowAirDropPTRFirmwareSent", UInt64(0), 32);
     int enabled = 0;
     if (PE_parse_boot_argn("-mtkllw", &enabled, sizeof(enabled))) {
         char build[32] = {};
@@ -3953,12 +3960,12 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         int mixed = 0;
         PE_parse_boot_argn("amtk_llw_mixed",&mixed,sizeof(mixed));
         llwMixed = mixed == 1;
-        setProperty("MtkLLWBuild", "peer-cache-v1-clean");
+        mtkDiagSetProp(this, "MtkLLWBuild", "peer-cache-v1-clean");
         llwLock = IOLockAlloc();
         if (llwLock)
             llwCall = thread_call_allocate_with_options(llwWorker, this, THREAD_CALL_PRIORITY_KERNEL,
                 THREAD_CALL_OPTIONS_ONCE);
-        setProperty("MtkLLWStatus", llwCall ? "waiting for companion request" : "worker failed");
+        mtkDiagSetProp(this, "MtkLLWStatus", llwCall ? "waiting for companion request" : "worker failed");
     }
     stage("starting");
     if (!IO80211AWDLProtocol::start(controller))
@@ -4003,9 +4010,9 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     rxPool = createPool("mtk-awdl-rx", kRxPoolSizes, sizeof(kRxPoolSizes) / sizeof(kRxPoolSizes[0]), rxPoolCount);
     if (!txPool || !rxPool)
         return fail(kIOReturnNoMemory);
-    setProperty("MtkAwdlTxPoolPackets", txPoolCount, 32);
-    setProperty("MtkAwdlRxPoolPackets", rxPoolCount, 32);
-    IOLog("MTK AWDL: allocated Skywalk pools tx=%u rx=%u\n", txPoolCount, rxPoolCount);
+    mtkDiagSetProp(this, "MtkAwdlTxPoolPackets", txPoolCount, 32);
+    mtkDiagSetProp(this, "MtkAwdlRxPoolPackets", rxPoolCount, 32);
+    MTK_AWDL_LOGI("MTK AWDL: allocated Skywalk pools tx=%u rx=%u\n", txPoolCount, rxPoolCount);
 
     stage("allocating-queues");
     queues[0] = itlMakeTxSubmission(txPool, 128, 0, this, acceptTransmit, nullptr, 0);
@@ -4066,17 +4073,17 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
 
     if (auto *airport = OSDynamicCast(AirportItlwm, controller)) {
         airport->readAwdlAnnouncementCompletions(lastCompletions);
-        setProperty("MtkAwdlBssHeReady", lastCompletions.bssHeReady);
-        setProperty("MtkAwdlPeerHeSeen", lastCompletions.peerHeSeen);
-        setProperty("MtkAwdlPeerHeActive", lastCompletions.peerHeActive);
-        setProperty("MtkAwdlPeerWtblProfile", lastCompletions.peerWtblProfile, 32);
+        mtkDiagSetProp(this, "MtkAwdlBssHeReady", lastCompletions.bssHeReady);
+        mtkDiagSetProp(this, "MtkAwdlPeerHeSeen", lastCompletions.peerHeSeen);
+        mtkDiagSetProp(this, "MtkAwdlPeerHeActive", lastCompletions.peerHeActive);
+        mtkDiagSetProp(this, "MtkAwdlPeerWtblProfile", lastCompletions.peerWtblProfile, 32);
         peerFirmwareBaseline = lastCompletions.verifiedServiceSent;
     }
     setRunningState(false);
-    setProperty("MtkAwdlOffchanTxHeld", offchanTxHeld, 32);
-    setProperty("MtkAwdlOffchanTxFlushed", offchanTxFlushed, 32);
-    setProperty("MtkAwdlAwStartPosted", awStartPosted, 32);
-    setProperty("MtkAwdlAwEndPosted", awEndPosted, 32);
+    mtkDiagSetProp(this, "MtkAwdlOffchanTxHeld", offchanTxHeld, 32);
+    mtkDiagSetProp(this, "MtkAwdlOffchanTxFlushed", offchanTxFlushed, 32);
+    mtkDiagSetProp(this, "MtkAwdlAwStartPosted", awStartPosted, 32);
+    mtkDiagSetProp(this, "MtkAwdlAwEndPosted", awEndPosted, 32);
     awWindowTimer = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityKernel,
         this, dispatchAwWindow);
     if (awWindowTimer && workLoop->addEventSource(awWindowTimer) == kIOReturnSuccess)
@@ -4086,10 +4093,10 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
     announcementTimer = IOTimerEventSource::timerEventSource(this, announcementTimerFired);
     if (announcementTimer && workLoop->addEventSource(announcementTimer) == kIOReturnSuccess) {
         announcementTimer->setTimeoutMS(113);
-        setProperty("MtkAwdlTxTimer", true);
+        mtkDiagSetProp(this, "MtkAwdlTxTimer", true);
     } else {
         OSSafeReleaseNULL(announcementTimer);
-        setProperty("MtkAwdlTxTimer", false);
+        mtkDiagSetProp(this, "MtkAwdlTxTimer", false);
     }
     // The announcement timer delivers asynchronous peer and MI completions.
     if (llwLock) {
@@ -4097,16 +4104,16 @@ IOReturn MtkAWDLInterface::initializeNetwork(IO80211Controller *controller,
         int disable = 0;
         peerControlEnabled = llwParamsABI && llwCall && announcementTimer && airport &&
             airport->isMT7922() && !PE_parse_boot_argn("-mtknoumi", &disable, sizeof(disable));
-        setProperty("MtkAwdlPeerControlEnabled", peerControlEnabled);
+        mtkDiagSetProp(this, "MtkAwdlPeerControlEnabled", peerControlEnabled);
     }
     dataPump = IOTimerEventSource::timerEventSource(this, dataPumpFired);
     if (dataPump && workLoop->addEventSource(dataPump) != kIOReturnSuccess)
         OSSafeReleaseNULL(dataPump);
-    setProperty("MtkAwdlDataFastPump", dataPump != nullptr);
-    setProperty("MtkAwdlDataLinkDowns", UInt64(0), 32);
-    setProperty("MtkAwdlTxQueueStalls", UInt64(0), 32);
-    setProperty("MtkAwdlTxQueueWakeups", UInt64(0), 32);
-    setProperty("MtkAwdlEct1Cleared", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlDataFastPump", dataPump != nullptr);
+    mtkDiagSetProp(this, "MtkAwdlDataLinkDowns", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlTxQueueStalls", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlTxQueueWakeups", UInt64(0), 32);
+    mtkDiagSetProp(this, "MtkAwdlEct1Cleared", UInt64(0), 32);
     if (llwLock) {
         IOLockLock(llwLock);
         llwReady = true;

@@ -7,6 +7,8 @@
 //
 
 #include "AirportMtk7922V2.hpp"
+#include <HAL/MtkBuildDiag.hpp>
+#include <IOKit/IOMessage.h>
 #if defined(MTK_NATIVE_AWDL) && defined(AIRPORT_WCL)
 #define AirportItlwm AirportMtk7922
 #include "awdl/MtkAwdlInterface.hpp"
@@ -254,7 +256,7 @@ void AirportMtk7922::fakeScanDone(OSObject *owner, IOTimerEventSource *sender)
                  (unsigned)that->fScanDoneDefers,
                  (unsigned)that->fScanDonePosts,
                  (unsigned)that->fScanDoneWait);
-        that->setProperty("MtkScanDoneDefer", dg);
+        mtkDiagSetProp(that, "MtkScanDoneDefer", dg);
     }
     that->fScanDoneWait = 0;
     that->fNetIf->postMessage(APPLE80211_M_SCAN_DONE, &msg, 4, 0);
@@ -444,7 +446,7 @@ bool AirportMtk7922::start(IOService *provider)
     setProperty("DriverKitDriver", kOSBooleanFalse);
 #ifdef AIRPORT_WCL
     if (!initCCLogs()) {
-        XYLog("CCLog init fail\n");
+        MTK_ERR("CCLog init fail\n");
         releaseAll();
         return false;
     }
@@ -486,7 +488,7 @@ bool AirportMtk7922::start(IOService *provider)
     const IONetworkMedium *primaryMedium;
     if (!createMediumTables(&primaryMedium) ||
         !setCurrentMedium(primaryMedium) || !setSelectedMedium(primaryMedium)) {
-        XYLog("setup medium fail\n");
+        MTK_ERR("setup medium fail\n");
         releaseAll();
         return false;
     }
@@ -499,7 +501,7 @@ bool AirportMtk7922::start(IOService *provider)
         fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_NOHT40;
     
     if (!fHalService->attach(pciNub)) {
-        XYLog("attach fail\n");
+        MTK_ERR("attach fail\n");
         super::stop(pciNub);
         releaseAll();
         return false;
@@ -514,7 +516,7 @@ bool AirportMtk7922::start(IOService *provider)
     setProperty("MtkInterface", "enabled");
     fWatchdogWorkLoop = IOWorkLoop::workLoop();
     if (fWatchdogWorkLoop == NULL) {
-        XYLog("init watchdog workloop fail\n");
+        MTK_ERR("init watchdog workloop fail\n");
         fHalService->detach(pciNub);
         super::stop(pciNub);
         releaseAll();
@@ -522,7 +524,7 @@ bool AirportMtk7922::start(IOService *provider)
     }
     watchdogTimer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &AirportMtk7922::watchdogAction));
     if (!watchdogTimer) {
-        XYLog("init watchdog fail\n");
+        MTK_ERR("init watchdog fail\n");
         fHalService->detach(pciNub);
         super::stop(pciNub);
         releaseAll();
@@ -531,7 +533,7 @@ bool AirportMtk7922::start(IOService *provider)
     fWatchdogWorkLoop->addEventSource(watchdogTimer);
     rxPollTimer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &AirportMtk7922::rxPollAction));
     if (!rxPollTimer) {
-        XYLog("init rxPollTimer fail\n");
+        MTK_ERR("init rxPollTimer fail\n");
         fHalService->detach(pciNub);
         super::stop(pciNub);
         releaseAll();
@@ -548,7 +550,7 @@ bool AirportMtk7922::start(IOService *provider)
 #else
     if (!fNetIf->init(this)) {
 #endif
-        XYLog("Skywalk interface init fail\n");
+        MTK_ERR("Skywalk interface init fail\n");
         super::stop(provider);
         releaseAll();
         return false;
@@ -558,20 +560,20 @@ bool AirportMtk7922::start(IOService *provider)
 
 #ifndef AIRPORT_WCL
     if (!initCCLogs()) {
-        XYLog("CCLog init fail\n");
+        MTK_ERR("CCLog init fail\n");
         super::stop(provider);
         releaseAll();
         return false;
     }
 #endif
     if (!fNetIf->attach(this)) {
-        XYLog("attach to service fail\n");
+        MTK_ERR("attach to service fail\n");
         super::stop(provider);
         releaseAll();
         return false;
     }
     if (!attachInterface(fNetIf, this)) {
-        XYLog("attach to interface fail\n");
+        MTK_ERR("attach to interface fail\n");
         super::stop(provider);
         releaseAll();
         return false;
@@ -583,21 +585,21 @@ bool AirportMtk7922::start(IOService *provider)
                                              true
 #endif
                                              )) {
-        XYLog("attach to IONetworkController interface fail\n");
+        MTK_ERR("attach to IONetworkController interface fail\n");
         super::stop(provider);
         releaseAll();
         return false;
     }
     memset(&registInfo, 0, sizeof(registInfo));
     if (!fNetIf->initRegistrationInfo(&registInfo, 1, sizeof(registInfo))) {
-        XYLog("initRegistrationInfo fail\n");
+        MTK_ERR("initRegistrationInfo fail\n");
         super::stop(provider);
         releaseAll();
         return false;
     }
 #ifndef AIRPORT_WCL
     if (!fNetIf->initRegistrationInfo(&registInfo, 1, sizeof(registInfo))) {
-        XYLog("initRegistrationInfo fail\n");
+        MTK_ERR("initRegistrationInfo fail\n");
         super::stop(provider);
         releaseAll();
         return false;
@@ -644,38 +646,40 @@ bool AirportMtk7922::start(IOService *provider)
             const uint8_t tp[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
             memcpy(awdlTestPeer.address, tp, sizeof(tp));
             snprintf(awdlTestPeer.hostname, sizeof(awdlTestPeer.hostname), "testpeer");
-            setProperty("MtkAwdlTestPeer", "02:11:22:33:44:55");
+            mtkDiagSetProp(this, "MtkAwdlTestPeer", "02:11:22:33:44:55");
         }
     }
     {
         int no_awdl = 0;
         if (PE_parse_boot_argn("-mtknoawdl", &no_awdl, sizeof(no_awdl))) {
-            setProperty("MtkAwdlAutoArmed", false);
-            setProperty("MtkAwdlDisableReason", "boot-arg");
+            mtkDiagSetProp(this, "MtkAwdlAutoArmed", false);
+            mtkDiagSetProp(this, "MtkAwdlDisableReason", "boot-arg");
         } else if (!mtkAwdlTahoeAbiMatches()) {
-            setProperty("MtkAwdlAutoArmed", false);
-            setProperty("MtkAwdlDisableReason", "abi-mismatch");
+            mtkDiagSetProp(this, "MtkAwdlAutoArmed", false);
+            mtkDiagSetProp(this, "MtkAwdlDisableReason", "abi-mismatch");
         } else if (!fHalService || !fHalService->awdlEngineReady()) {
-            setProperty("MtkAwdlAutoArmed", false);
-            setProperty("MtkAwdlDisableReason", "hal-stub");
+            mtkDiagSetProp(this, "MtkAwdlAutoArmed", false);
+            mtkDiagSetProp(this, "MtkAwdlDisableReason", "hal-stub");
         } else if (awdlRegistrationLock) {
             IOLockLock(awdlRegistrationLock);
             if (!awdlStopping) {
                 __atomic_store_n(&mtk_awdl_diagnostics_armed, 1, __ATOMIC_RELEASE);
-                setProperty("MtkAwdlProbeArmed", true);
-                setProperty("MtkAwdlAutoArmed", true);
-                setProperty("MtkAwdlChipMode", isMT7922() ? "mt7922" : "mt7921");
+                mtkDiagSetProp(this, "MtkAwdlProbeArmed", true);
+                mtkDiagSetProp(this, "MtkAwdlAutoArmed", true);
+                mtkDiagSetProp(this, "MtkAwdlChipMode", isMT7922() ? "mt7922" : "mt7921");
+#ifdef MTK_DIAG
                 IOLog("MTK AWDL: auto-armed AWDL for %s\n", isMT7922() ? "MT7922" : "MT7921");
+#endif
             }
             IOLockUnlock(awdlRegistrationLock);
             if (!awdlStopping && awdlRxTimer == nullptr && gMtkWorkloop && fHalService) {
                 awdlRxTimer = IOTimerEventSource::timerEventSource(this, &AirportMtk7922::awdlRxService);
                 if (awdlRxTimer && gMtkWorkloop->addEventSource(awdlRxTimer) == kIOReturnSuccess) {
                     awdlRxTimer->setTimeoutMS(2);
-                    setProperty("MtkAwdlRxTimer", true);
+                    mtkDiagSetProp(this, "MtkAwdlRxTimer", true);
                 } else {
                     OSSafeReleaseNULL(awdlRxTimer);
-                    setProperty("MtkAwdlRxTimer", false);
+                    mtkDiagSetProp(this, "MtkAwdlRxTimer", false);
                 }
             }
         }
@@ -683,6 +687,21 @@ bool AirportMtk7922::start(IOService *provider)
 #endif
     registerService();
     return true;
+}
+
+/* XNU calls systemWillShutdown() for every power-plane driver on system
+ * shutdown/restart.  Send a clean over-the-air leave (DISASSOC + DEAUTH)
+ * while the link is still RUN so the AP/mesh controller removes our STA/key
+ * session; otherwise the next boot's first ASSOCs got no EAPOL M1 until the
+ * AP cleared its stale entry (8-11 cycles / 40s+). */
+void AirportMtk7922::systemWillShutdown(IOOptionBits specifier)
+{
+    XYLog("%s specifier=0x%x\n", __FUNCTION__, (unsigned)specifier);
+    if ((specifier == kIOMessageSystemWillPowerOff ||
+         specifier == kIOMessageSystemWillRestart) && fHalService != NULL) {
+        fHalService->shutdownLeave();
+    }
+    super::systemWillShutdown(specifier);
 }
 
 void AirportMtk7922::stop(IOService *provider)
@@ -801,7 +820,7 @@ bool AirportMtk7922::configureInterface(IONetworkInterface *netif)
     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
     
     if (super::configureInterface(netif) == false) {
-        XYLog("super failed\n");
+        MTK_ERR("super failed\n");
         return false;
     }
     
@@ -1330,12 +1349,12 @@ SInt32 AirportMtk7922::disableVirtualInterface(IO80211VirtualInterface *vif)
 IO80211VirtualInterface *AirportMtk7922::createVirtualInterface(ether_addr *address, UInt role)
 {
     if (mtk_awdl_diagnostics_enabled() && role == APPLE80211_VIF_AWDL && address) {
-        setProperty("MtkAwdlProbeFactoryRequested", true);
-        setProperty("MtkAwdlStage", "allocating-interface");
+        mtkDiagSetProp(this, "MtkAwdlProbeFactoryRequested", true);
+        mtkDiagSetProp(this, "MtkAwdlStage", "allocating-interface");
         auto *interface = new MtkAWDLInterface;
         if (!interface)
             return nullptr;
-        setProperty("MtkAwdlStage", "initializing-interface");
+        mtkDiagSetProp(this, "MtkAwdlStage", "initializing-interface");
         const auto *ic = fHalService ? fHalService->get80211Controller() : nullptr;
         if (ic && interface->prepareConfiguration(*ic, awdlTestPeer) &&
             interface->init(this, address, role, "awdl"))
@@ -1356,7 +1375,7 @@ IOReturn AirportMtk7922::registerAwdlInterface(const ether_addr &requestedAddres
         result = kIOReturnSuccess;
     } else {
         ether_addr address = requestedAddress;
-        setProperty("MtkAwdlStage", "attaching-interface");
+        mtkDiagSetProp(this, "MtkAwdlStage", "attaching-interface");
         IO80211VirtualInterface *interface = nullptr;
         result = kIOReturnError;
         if (attachVirtualInterface(&interface, &address, APPLE80211_VIF_AWDL, false) && interface) {
@@ -1369,8 +1388,10 @@ IOReturn AirportMtk7922::registerAwdlInterface(const ether_addr &requestedAddres
             }
         }
     }
-    setProperty("MtkAwdlCreateResult", static_cast<UInt32>(result), 32);
+    mtkDiagSetProp(this, "MtkAwdlCreateResult", static_cast<UInt32>(result), 32);
+#ifdef MTK_DIAG
     IOLog("MTK AWDL: create result 0x%x\n", static_cast<UInt32>(result));
+#endif
     IOLockUnlock(awdlRegistrationLock);
     return result;
 }
@@ -1486,7 +1507,7 @@ getCARD_CAPABILITIES(OSObject *object,
     if (mtk_awdl_diagnostics_enabled()) {
         cd->capabilities[4] |= (1 << 0);
         cd->capabilities[9] |= (1 << 0);
-        setProperty("MtkAwdlProbeArmedCapsRead", true);
+        mtkDiagSetProp(this, "MtkAwdlProbeArmedCapsRead", true);
     }
 #endif
 //
@@ -1585,6 +1606,8 @@ setCOUNTRY_CODE(OSObject *object, struct apple80211_country_code_data *data)
     XYLog("%s cc=%s\n", __FUNCTION__, data->cc);
     if (data && data->cc[0] != 120 && data->cc[0] != 88) {
         memcpy(geo_location_cc, data->cc, sizeof(geo_location_cc));
+        if (fHalService != NULL)
+            fHalService->setCountryCode((const char *)geo_location_cc);
         fNetIf->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, NULL, 0, 0);
     }
     return kIOReturnSuccess;
@@ -1611,7 +1634,9 @@ setPOWER(OSObject *object,
 {
     if (!pd)
         return kIOReturnError;
+#ifdef MTK_DIAG
     IOLog("AirportMtk7922: setPOWER: num_radios[%d]  power_state(0:%u  1:%u  2:%u  3:%u)\n", pd->num_radios, pd->power_state[0], pd->power_state[1], pd->power_state[2], pd->power_state[3]);
+#endif
     if (pd->num_radios > 0) {
         bool isRunning = (fHalService->get80211Controller()->ic_ac.ac_if.if_flags & (IFF_UP | IFF_RUNNING)) != 0;
         if (pd->power_state[0] == 0) {

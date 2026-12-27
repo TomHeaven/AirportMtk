@@ -5,6 +5,7 @@
 #include "MtkAwdlInterface.hpp"
 #include "MtkLLWInterface.hpp"
 #include <Airport/AWDLCompat.h>
+#include <HAL/MtkBuildDiag.hpp>
 
 OSDefineMetaClassAndStructors(MtkLLWInterface, IO80211InfraInterface)
 
@@ -84,7 +85,7 @@ void MtkLLWInterface::stop(IOService *provider)
 
 void MtkLLWInterface::count(uint32_t &counter, const char *key)
 {
-    if (++counter <= 8 || !(counter % 128)) setProperty(key, counter, 32);
+    if (++counter <= 8 || !(counter % 128)) mtkDiagSetProp(this, key, counter, 32);
 }
 
 UInt32 MtkLLWInterface::submit(OSObject *owner, IOSkywalkTxSubmissionQueue *,
@@ -220,24 +221,24 @@ void MtkAWDLInterface::llwWorker(void *context, void *)
             old->setParentInterface(nullptr);
             old->terminate();
             old->release();
-            a->setProperty("MtkLLWStatus", "detached");
+            mtkDiagSetProp(a, "MtkLLWStatus", "detached");
         }
         return;
     }
     auto *controller = a->getProvider();
     if (!controller || a->llw || a->isInactive()) return;
-    a->setProperty("MtkLLWStatus", "creating");
+    mtkDiagSetProp(a, "MtkLLWStatus", "creating");
     const auto raw = __atomic_load_n(&a->requestedMac, __ATOMIC_RELAXED);
     ether_addr mac = {};
     memcpy(&mac, &raw, sizeof(mac));
     if (!raw || (mac.octet[0] & 1)) {
-        a->setProperty("MtkLLWStatus", "invalid AWDL MAC");
+        mtkDiagSetProp(a, "MtkLLWStatus", "invalid AWDL MAC");
         return;
     }
     auto *child = new MtkLLWInterface;
     if (!child || !child->init()) {
         OSSafeReleaseNULL(child);
-        a->setProperty("MtkLLWStatus", "init failed");
+        mtkDiagSetProp(a, "MtkLLWStatus", "init failed");
         return;
     }
     child->setInterfaceRole(2);
@@ -248,7 +249,7 @@ void MtkAWDLInterface::llwWorker(void *context, void *)
     const bool attached = child->attach(controller);
     const bool started = attached && child->start(controller);
     if (!started || !child->setup(a->workLoop, mac)) {
-        a->setProperty("MtkLLWStatus", !attached ? "attach failed" : !started ? "start failed" : "queue setup failed");
+        mtkDiagSetProp(a, "MtkLLWStatus", !attached ? "attach failed" : !started ? "start failed" : "queue setup failed");
         child->setParentInterface(nullptr);
         if (started) child->stop(controller);
         if (attached) child->detach(controller);
@@ -281,9 +282,9 @@ void MtkAWDLInterface::llwWorker(void *context, void *)
         // trailing options word.
         child->setLinkState(kIO80211NetworkLinkUp, 0, false, 0);
 #endif
-        a->setProperty("MtkLLWStatus", "link requested");
+        mtkDiagSetProp(a, "MtkLLWStatus", "link requested");
     } else {
-        a->setProperty("MtkLLWStatus", "BSD attach timeout");
+        mtkDiagSetProp(a, "MtkLLWStatus", "BSD attach timeout");
     }
 }
 

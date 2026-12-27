@@ -11,6 +11,7 @@
 #include "../AirportMtk7922SkywalkInterface.hpp"
 #include <kern/thread_call.h>
 #include <kern/clock.h>
+#include <HAL/MtkBuildDiag.hpp>
 #include <net80211/ieee80211_node.h>
 #include <net80211/ieee80211_ioctl.h>
 #include <net80211/ieee80211_priv.h>
@@ -256,7 +257,7 @@ void AirportMtk7922SkywalkInterface::publishWCLDebug(const char *tag)
         (unsigned)gWclLastBeaconLen, (unsigned)gWclLastBeaconValid);
     if (instance) {
         OSString *str = OSString::withCString(b);
-        if (str) { instance->setProperty("MtkWclDbg", str); str->release(); }
+        if (str) { mtkDiagSetProp(instance, "MtkWclDbg", str); str->release(); }
     }
 }
 
@@ -388,6 +389,15 @@ IOReturn AirportMtk7922SkywalkInterface::beginWCLScan(apple80211ScanRequest *req
             scanSource->cancelTimeout();
             return kIOReturnError;
         }
+    } else {
+        /* Already in S_SCAN (e.g. after leaveWCLNetwork): explicitly kick a
+         * fresh hardware scan for this request.  end_scan's single-pass
+         * return leaves the state in SCAN without an active scan; without
+         * this the request would time out after 20s (pre-association scan
+         * after AP DEAUTH). */
+        MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
+        if (mx != NULL)
+            mx->requestWclScanStart();
     }
     return kIOReturnSuccess;
 }
@@ -675,7 +685,7 @@ IOReturn AirportMtk7922SkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &j
                 if (instance != NULL) {
                     OSString *str = OSString::withCString(info);
                     if (str) {
-                        instance->setProperty("MtkWclJoinSel", str);
+                        mtkDiagSetProp(instance, "MtkWclJoinSel", str);
                         str->release();
                     }
                 }
@@ -948,8 +958,17 @@ IOReturn AirportMtk7922SkywalkInterface::leaveWCLNetwork()
      * toggle kept sending DEAUTH reason 2 for several reassociations).
      * Send DISASSOC + DEAUTH like net80211's S_INIT leave path, with short
      * TX flush delays while DMA is still active. */
-    if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bss != NULL &&
-        ic->ic_send_mgmt != NULL) {
+    /* If the AP just sent DEAUTH r=2, net80211 has already demoted the state
+     * to S_AUTH before airportd's leave request arrives.  Still send the
+     * DISASSOC leave while the STA/WTBL record is present (teardownPeer runs
+     * only at the S_SCAN transition): the mesh AP sees our explicit leave
+     * (TXS 1/1 in ~1ms in earlier builds).  Skip the follow-up DEAUTH since
+     * the AP already removed our STA entry (not ACKed/TXS). */
+    bool apDeauth = wclLastDeauthEvtTick != 0 &&
+        mach_absolute_time() - wclLastDeauthEvtTick < 3000000000ULL;
+    if ((ic->ic_state == IEEE80211_S_RUN ||
+         (ic->ic_state == IEEE80211_S_AUTH && apDeauth)) &&
+        ic->ic_bss != NULL && ic->ic_send_mgmt != NULL) {
         uint8_t lbss[6];
         memcpy(lbss, ic->ic_bss->ni_bssid, 6);
         MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
@@ -963,14 +982,6 @@ IOReturn AirportMtk7922SkywalkInterface::leaveWCLNetwork()
                                       IEEE80211_FC0_SUBTYPE_DISASSOC,
                                       IEEE80211_REASON_ASSOC_LEAVE, 0);
             mx->waitLeaveTx("WCLleave dis", 60, txs0, mgmt0, fail0, err0);
-            /* If the AP just sent DEAUTH r=2, it already removed our STA
-             * entry: a follow-up DEAUTH from us is not ACKed/TXS (observed
-             * txs+0/1 64ms + retry 85ms every reconnect cycle), while the
-             * DISASSOC still completes TXS in ~1ms.  Skip the redundant
-             * DEAUTH/dea2 waits for AP-initiated leaves; keep DISASSOC+DEAUTH
-             * for voluntary power-off where both get TXS 1/1 in ~1ms. */
-            bool apDeauth = wclLastDeauthEvtTick != 0 &&
-                mach_absolute_time() - wclLastDeauthEvtTick < 3000000000ULL;
             if (apDeauth) {
                 mx->noteEvent("WCLleave dea-skip ap");
             } else {
@@ -1278,7 +1289,7 @@ void AirportMtk7922SkywalkInterface::handleWCLEvent(int code, void *data)
                     if (instance != NULL) {
                         OSString *str = OSString::withCString(info);
                         if (str != NULL) {
-                            instance->setProperty("MtkWclJoinSel", str);
+                            mtkDiagSetProp(instance, "MtkWclJoinSel", str);
                             str->release();
                         }
                     }

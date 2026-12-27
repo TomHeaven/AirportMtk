@@ -12,6 +12,7 @@ MediaTek MT7922 / 同族 Connac2 网卡的原生 macOS Wi‑Fi 驱动（kext）�
 | MediaTek MT7961 / MT7921 | `14c3:7961`、`14c3:0608` | ⚙️ 代码/固件就绪（MT7921+MT7920 固件已内嵌、芯片门控已实现），待真机验证 |
 | MediaTek MT7920 | `14c3:7920` | ⚙️ 代码/固件就绪（MT7920 固件已内嵌），待真机验证 |
 | MediaTek MT7902 | `14c3:7902` | ⚙️ 代码/固件就绪（MT7902 固件 + 专用 DMA 布局 `MwxDmaLayout.h`），待真机验证 |
+| MediaTek MT7925 家族（Connac3） | `14c3:7925`、`14c3:0717` 等 | ⏳ **P10 进行中（P10-1 基础设施已完成 2026-12-26；P10-2+ 待固件授权与实体硬件）**：当前版本尚不支持，需独立 Connac3 HAL（固件、DMA/寄存器、HE/6GHz/EHT/MLO 子集），详见 [docs/P10-MT7925-PLAN.md](docs/P10-MT7925-PLAN.md) 与 [docs/P9-COMPATIBILITY-PLAN.md](docs/P9-COMPATIBILITY-PLAN.md) |
 
 - 驱动内嵌 8 个 Connac2 固件 blob（MT7922 / MT7921 / MT7920 / MT7902 各 patch+RAM，构建时生成并做 SHA256 校验，二进制不入库）。
 - 与 Intel `AirportItlwm`（`8086:*`）互不冲突，可同时加载。
@@ -26,7 +27,7 @@ MediaTek MT7922 / 同族 Connac2 网卡的原生 macOS Wi‑Fi 驱动（kext）�
 - 吞吐与同网 Intel 网卡持平（2026‑12‑25 多次交替基准：en3 中位 46–49 MB/s，ratio 0.93–1.03；单次峰值 ~51 MB/s）
 - macOS 15.2+/26（WCL / AirPort 私有接口）桥接与头文件已具备，三目标（sonoma/sequoia/tahoe）均可构建
 - **AirDrop / AWDL**（macOS 15.7.5 真机验证）：iPhone 13（iOS 18.7.2）双向传输、未打开 Finder AirDrop 也可发现本机；真实事件唤醒 AWDL、空闲自动回归 idle
-- **快速重连**：冷 boot 首连 `join.channelSpec` 单信道 fast-scan（0.176s）、rejoin fast-scan 0.27s、missing-M1 早发重试、power wake 全量 `hwReinitFull`；真机 boot→PORT1 低至 ~10s（视 AP stale 1–2 轮 10–32s）
+- **快速重连与自动恢复**：冷 boot 首连 `join.channelSpec` 单信道 fast-scan（0.176s）、AP DEAUTH 后 0.2–0.5s 内 WCLjoin + fast-scan 0.14s（每轮 ≈ AP 3.1s + 重连 ~1s，实测 4.1s/轮）、`teardownPeer` 离网 BSS/STA 清理与 pre-auth DEAUTH 门控、系统关机/重启 `shutdownLeave`；固件 coredump / SER / MCU 命令超时自动触发 WFSYS reset + 固件重载（~1.3s）并走 WCL `DRIVER_STOPPED/RESET_BEGIN/READY` 让 airportd 自动重连（可用 UDP 9999 `MTCD` 标记模拟测试）；真机 AP 无 stale 时 boot→PORT1 **9.9s**，AP 外部 stale 窗口 0–15 轮时每轮 4.1s，自动恢复不卡死
 
 ## 仓库结构
 
@@ -44,20 +45,23 @@ dashboard.html  自动开发任务面板（可选）
 依赖：Xcode 15（macOS 14 SDK）、`python3`、`kext/MacKernelSDK`（已随仓库提供，Apple Public Source License）。
 
 ```sh
-sh tools/build.sh            # 下载/校验固件 → 生成内嵌固件 → xcodebuild → 静态检查（Sonoma，默认）
-sh tools/build.sh clean      # 干净重建
-sh tools/build.sh sequoia    # Sequoia 目标（AIRPORT_WCL）；tahoe 同理
-sh tools/run_host_tests.sh   # host 单测（ASan+UBSan）
-python3 -I tools/verify_fw_embed.py  # 校验内嵌固件解压后 SHA256 与 fw/SHA256SUMS 一致
+sh tools/build.sh                     # Release：Sonoma 默认（低诊断开销，正式发布）
+sh tools/build.sh sonoma debug        # Debug：保留完整诊断日志/属性/触发
+sh tools/build.sh clean               # 干净重建
+sh tools/build.sh sequoia             # Sequoia 目标（AIRPORT_WCL）；tahoe 同理
+sh tools/build.sh sequoia-awdl debug  # macOS 15 AWDL 诊断版
+sh tools/run_host_tests.sh            # host 单测（ASan+UBSan）
+sh tools/package_variants.sh          # 打包 dist/AirportMtk7922-<os>-<Release|Debug>.zip
+python3 -I tools/verify_fw_embed.py   # 校验内嵌固件解压后 SHA256 与 fw/SHA256SUMS 一致
 ```
 
-产物：`kext/build/Release/AirportMtk7922.kext`。
+产物目录统一为 `kext/build/<os>-<Release|Debug>/AirportMtk7922.kext`（如 `kext/build/sonoma-Release`、`kext/build/sequoia-awdl-Debug`）。Debug/Release 差异、Release 保留的最小属性/日志清单见 [docs/DEBUG-RELEASE-BUILD.md](docs/DEBUG-RELEASE-BUILD.md)；运行时用 `ioreg -r -c AirportMtk7922` 查看 `MtkBuild=debug|release`。
 
 ## 安装与验证（OpenCore）
 
 > 修改 EFI 前请先备份可启动的 EFI（例如拷贝到 U 盘）。
 
-1. 将 `kext/build/Release/AirportMtk7922.kext` 复制到 `EFI/OC/Kexts/`。
+1. 将 `kext/build/sonoma-Release/AirportMtk7922.kext`（macOS 15 用 `kext/build/sequoia-awdl-Release/AirportMtk7922.kext`）复制到 `EFI/OC/Kexts/`。
 2. 在 `EFI/OC/config.plist` 的 `Kernel → Add` 中加入：
 
 ```xml
@@ -99,6 +103,7 @@ sh tools/auto_loop.sh                 # 可选：自动闭环开发循环（需�
 - [docs/LATENCY-FIX.md](docs/LATENCY-FIX.md) — 3ms 延迟根因与修复
 - [docs/P9-SUMMARY.md](docs/P9-SUMMARY.md) — P9（AirDrop / AWDL / 重连稳定性）阶段总结
 - [docs/P9-COMPATIBILITY-PLAN.md](docs/P9-COMPATIBILITY-PLAN.md) — 同族芯片 / macOS 15·26 / 蓝牙兼容方案
+- [docs/P10-MT7925-PLAN.md](docs/P10-MT7925-PLAN.md) — P10 MT7925（Connac3）支持预研与实施计划草案
 - [docs/TODO.md](docs/TODO.md) — 待办与阻塞项
 - [docs/P6-ASSESSMENT.md](docs/P6-ASSESSMENT.md)、[docs/P7-SPEED-OPTIMIZATION.md](docs/P7-SPEED-OPTIMIZATION.md)
 

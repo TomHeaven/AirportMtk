@@ -72,6 +72,15 @@ public:
     /* P4: periodic RX / scan state-machine servicing (called from bridge timer) */
     virtual int pollRx() { return 0; }
 
+    /* P10-4m: OS/WCL country code change (ISO alpha-2); MT7925 re-applies
+     * domain + CLC/SKU, other chips ignore. */
+    virtual void setCountryCode(const char *) {}
+
+    /* System shutdown/restart: send a clean over-the-air leave (DISASSOC +
+     * DEAUTH) while the link is still RUN so the AP removes our STA/key
+     * session instead of leaving a stale entry for the next boot. */
+    virtual void shutdownLeave() {}
+
 #ifdef AIRPORT_WCL
     virtual IOReturn setScanHomeAwayTime(uint32_t) { return kIOReturnUnsupported; }
 #endif

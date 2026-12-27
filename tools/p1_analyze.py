@@ -234,6 +234,8 @@ def main():
     out.append("[IORegistry]")
     out.append("  AirportMtk7922 实例         : %s" % ("存在" if has_airport_inst else "不存在"))
     out.append("  MtkPCIEDeviceWrapper        : %s" % ("存在" if has_wrapper else "不存在/未解析"))
+    mtk_build = ioreg_props.get("MtkBuild", "未上报")
+    out.append("  构建变体 (MtkBuild)          : %s" % mtk_build)
     out.append("")
     out.append("[P2 hwProbe (ioreg 属性)]")
     for k in ("MtkHwProbe", "MtkChipId", "MtkHwRev", "MtkBound", "MtkBarSize", "MtkWfsysRst", "MtkIntMask",

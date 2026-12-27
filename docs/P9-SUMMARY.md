@@ -92,7 +92,7 @@ P9 阶段目标（AirDrop 发现与双向传输、开机/power-on 重连稳定�
 
 ## 4. 已知限制与后续可选事项
 
-1. **AP 侧 stale `DEAUTH r=2`**：`Home` mesh AP `.54` 对冷 boot/power-on 的首次若干次 ASSOC 不发 M1、约 3.1s 后 `DEAUTH r=2`；属外部 AP/回传状态。冷 boot 1–2 轮，power-on 5–7 轮（~60s）。驱动已尽量缩短每轮与首扫；若要进一步规避需每次连接随机 new private MAC（涉及 airportd/WCL 配合，改动大）。
+1. **AP 侧 stale `DEAUTH r=2`**：`Home` mesh AP `.54` 对冷 boot/power-on/崩溃恢复后的首次若干次 ASSOC 不发 M1、约 3.1s 后 `DEAUTH r=2`；属外部 AP/回传状态（实测 0–15 轮；每 boot 轮换全新 MAC 仍 10 轮、clean DISASSOC/DEAUTH 与 45s 静默 off 均不能缩短该窗口，判断与 MAC/leave 无关）。每次失败窗口 `DEARUN data=0 bcn=30`（AP 未发任何数据帧）。驱动每轮已缩至 4.1s（AP 3.1s + rejoin 0.2–0.5s + fast-scan 0.14s）；AP 无 stale 时 boot→PORT1 9.9s。详见 §7。
 2. **首次 CoreWLAN 扫描偶发 count=0**：紧接 power toggle 后的第一次扫描偶发返回 0，2s 后复测正常（count=3–4）。
 3. **AWDL 唤醒依赖真实 UI/事件**：无头命令行探针无法模拟 AirDrop 浏览唤醒 AWDL，属 macOS 行为。
 4. **蓝牙/AWDL 共存**：已与 iPhone 13 iOS 18.7.2 真机验证；更多设备互操作可按需扩展测试。
@@ -112,3 +112,37 @@ P9 阶段目标（AirDrop 发现与双向传输、开机/power-on 重连稳定�
 - WCL/重连：`kext/AirportMtk7922/WCL/WCL.cpp`、`kext/AirportMtk7922/AirportMtk7922V2.cpp`、`kext/AirportMtk7922/AirportMtk7922SkywalkInterface.{hpp,cpp}`、`kext/itl80211/openbsd/net80211/ieee80211_{input,node}.c`。
 - 诊断/验证工具：`tools/power_toggle_test.py`（toggle 重连计时）、`tools/soak_check.py`（P9 长稳探针）、`tools/gen_dashboard.py`、`.tmp/bench/parallel_bench.py`。
 - 文档：`docs/ROADMAP.md`、`docs/PERFORMANCE.md`、`docs/AWDL-PORT-PLAN.md`、`docs/AUTO-LOOP.md`、`.tmp/auto-loop/progress.md`（完整逐轮记录）。
+
+## 7. 2026-12-26 晚间补丁（自动化续修：自动连接、快速重连与固件崩溃恢复）
+
+P9 完成后，用户反馈冷 boot 偶发"无法自动连接"（约 48–68s）并重新开启自动闭环修复；新增验证工具/方法均在真机 macOS 15.7.5 USB EFI 完成。
+
+### 7.1 "无法自动连接"根因与修复（WCL 扫描状态）
+
+- 根因：`WCL.cpp beginWCLScan()` 在 `ic_state == S_SCAN` 时仅设置 pending 标志，不启动硬件扫描；`ieee80211_end_scan()` 单遍返回后状态停在 SCAN 无 active scan，后续 pre-association WCL scan 只能等 20s timeout（airportd `Scan SUCCEEDED duration=20004ms`），造成 48s+ 无法自动连接。
+- 修复：`MtkMwx::requestWclScanStart()`（置 `fScanPending`，若 `fScanActive` 则 `fScanRestartReq`）；`beginWCLScan()` 在 S_SCAN 分支调用它。修复后 airportd post-deauth scan 0.2–1.8s 完成，无 20s 超时。
+- 后续又修复 `SCAN skip post-deauth` 分支 break 前未更新 `ic_state` 的回归（曾导致 `scanErr=90`、WCLjoin 迟到 56s）：分支内显式 `ic->ic_state = IEEE80211_S_SCAN`。
+
+### 7.2 重连加速与 AP stale 实测
+
+- `RUN→AUTH`（AP DEAUTH 拆除）不再重跑 `assocSetup`/pre-auth DEAUTH；只有 `ostate == S_SCAN` 的真实新建连才发 pre-auth DEAUTH（30ms）。
+- 新增 `teardownPeer()` + `mcuSetAssociatedBss()`：进入 SCAN/INIT 时向固件发 UNI_BSS_INFO_BASIC off（conn_state=1）+ `STA_REC_UPDATE(remove)`，对齐 Arxusion/OpenBSD 离网清理（`LEAVE scan/init off=0 sta=0`）。
+- WCL `leaveWCLNetwork()` 支持 AP deauth 后状态已降为 AUTH 时仍由单线程发 DISASSOC（`WCLleave dis ... txs+2/1 1ms` ACK），避免与 rxPoll 并发。
+- 实测 AP `.54` stale：失败窗口 `DEARUN ms≈3101 data=0 prot=0 bcn=30 ... eap=0`（AP 3.1s 内未发任何数据帧/无 M1 重传）；每次 AP DEAUTH 后 0.2–0.5s 即 WCLjoin + 0.14s fast-scan + assoc（每轮 ≈4.1s）。跨多次 boot stale 轮数 0–15（AP 外部窗口约 50–75s after disconnect）；轮换每 boot 新私有 MAC 仍 10 轮（DHCP 10.67.1.83 正常），clean leave/45s off 亦不能缩短，确认外部 AP/回传行为；MAC 轮换实验已回退以保持稳定私有 MAC。AP 无 stale 的 boot 实测 boot→PORT1 **9.9s**（`MtkDeauth n=0`，EAPOL M1 3ms），与 P9 最佳 10.2s 一致。
+- `systemWillShutdown()` → `MtkMwx::shutdownLeave()`：关机/重启时在 RUN 态发 DISASSOC+DEAUTH 等待 TXS（clean leave；保留为规范离网路径）。
+- 早期 EARLY missing-M1 重试与 `fPmWakeSession` 门控在后续真机验证中确认会拉长 AP deauth 周期，已移除；`fFastScanStreak` 在 AP DEAUTH r=2 时清零。
+
+### 7.3 固件崩溃自动恢复（coredump / SER / MCU 超时）
+
+- 背景：一次冷 boot 连续 4 轮 stale 后第 5 次 join 出现 `AUTH setup-fail rv=60`（MCU ETIMEDOUT）→ `rv=5` / `MtkHwScan=unavailable:fw-coredump` / `MtkCrashDiag cd=1`，旧驱动仅累加 `fMcuCoredump` 后永久停摆（状态 SCAN、WCL joinPending、离线）。
+- 参考实现：`.tmp/ref/amw_api/MtkMwx.cpp`（coredump→hard_reset+mwx_reset、MCU 超时→reset、`MT_MCU_CMD_STOP_DMA` SER→fullreset、stop/init 发 `DRIVER_STOPPED/RESET_BEGIN/READY`；离网 BSS/STA 清理防止 wcid 复用/firmware coredump）、OpenBSD `if_mwx.c`、Linux `mt7921_mcu.c`/`mt7921_mac.c`（`mt792x_reset`）。
+- 实现（`MtkMwx.{hpp,cpp}`、`mtk_mwx_reg.h`）：
+  * 错误检测：`MT_MCU_CMD_STOP_DMA(_FW_RELOAD)` SER；EID 0xf0 coredump（`FWCD`）；`mcuWaitResp` 连续超时（`MCUTO`）；`assocSetup` 失败 ETIMEDOUT/存在 coredump 时置 `fCrashPending` 并停在 SCAN。
+  * 恢复线程 `crashRecoveryThread()`（`thread_call`，非 controller workloop，避免 WCL gate 死锁）：`RECOVER #n r= cd= st=` → `ieee80211_new_state(S_INIT,-1)` → 清 IFF_RUNNING/scan/bgscan → WCL `DRIVER_STOPPED`+`DRIVER_RESET_BEGIN` → `hwReinitFull()`（WFSYS reset + 固件重载 + DMA/RX fill + MAC/EDCA/DEV_INFO）→ 恢复 IFF_RUNNING → `DRIVER_READY`；成功 `RECOVER ok #n ms≈1300`。3s 冷却。
+  * `disable()` 在 `fInReinit` 期间延后（`DISABLE defer reinit`/`fDeferDisable`），避免 airportd 在 reinit 期间并发 `disable/hwSuspend`；`pollRx()` 顶部仅 `fInReinit` 时停轮询，确保等待期间 TXS/RX 正常处理。
+  * 调试触发：UDP 目的端口 9999 payload `MTCD`（`MtkMwx.cpp` TX marker）置 `fCrashPending r=9`，用于真机验证恢复全链路。
+- 验证（MTCD，boot F01FE9FA）：`MTCD test` → `RECOVER #1 r=9 cd=0 st=4` → `RECOVER ok #1 ms=1327` → `MAC reprog me=0 off=0 on=0`（两次）→ airportd 重新 scan/join；随后仅受 AP 外部 stale 13 轮（每轮 4.1s）约 56s 后 `PORT 1`、IP 10.67.1.171、WPA pair/group/port=1；无竞态/无卡死/无 panic。恢复后回归：ping 0%/2.4ms、curl 下载 31.35/28.15 MB/s、CoreWLAN count=3、bgscan ok、AWDL 空闲；`power_toggle_test.py --cycles 1` 最终 PORT1、ping 0%/2.35ms、rx_err=0。
+
+### 7.4 已知限制（更新）
+
+- AP `.54` stale 窗口仍为外部行为：重启/toggle/崩溃恢复后 0–15 轮、每轮 4.1s，总时长受 AP 窗口（约 50–75s from disconnect）限制；驱动侧已接近 AP 3.1s DEAUTH 下限。真实固件 coredump 无法提前发 leave，恢复后重连同样需等待 AP stale 窗口（MTCD 与真实崩溃路径一致，恢复自身 1.3s 且必定完成）。

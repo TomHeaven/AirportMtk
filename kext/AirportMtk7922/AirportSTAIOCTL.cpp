@@ -1027,7 +1027,9 @@ setPOWER(OSObject *object,
 {
     if (!pd)
         return kIOReturnError;
+#ifdef MTK_DIAG
     IOLog("AirportMtk7922: setPOWER: num_radios[%d]  power_state(0:%u  1:%u  2:%u  3:%u)\n", pd->num_radios, pd->power_state[0], pd->power_state[1], pd->power_state[2], pd->power_state[3]);
+#endif
     if (pd->num_radios > 0) {
         bool isRunning = (fHalService->get80211Controller()->ic_ac.ac_if.if_flags & (IFF_UP | IFF_RUNNING)) != 0;
         if (pd->power_state[0] == 0) {
@@ -1313,6 +1315,8 @@ setCOUNTRY_CODE(OSObject *object, struct apple80211_country_code_data *data)
     XYLog("%s cc=%s\n", __FUNCTION__, data->cc);
     if (data && data->cc[0] != 120 && data->cc[0] != 88) {
         memcpy(geo_location_cc, data->cc, sizeof(geo_location_cc));
+        if (fHalService != NULL)
+            fHalService->setCountryCode((const char *)geo_location_cc);
         fNetIf->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED);
     }
     return kIOReturnSuccess;
