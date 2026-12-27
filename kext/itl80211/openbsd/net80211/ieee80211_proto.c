@@ -1683,7 +1683,8 @@ justcleanup:
                     " HE enabled" : "");
 			}
 #if defined(AIRPORT_WCL)
-            if (!(ic->ic_flags & IEEE80211_F_RSNON) || ni->ni_port_valid) {
+            if (!(ic->ic_flags & IEEE80211_F_RSNON) || ni->ni_port_valid ||
+                ic->ic_wcl_enterprise) {
 #elif defined(USE_APPLE_SUPPLICANT)
             {
 #elif (defined IO80211FAMILY_V2)

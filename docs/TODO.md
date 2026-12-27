@@ -4,6 +4,15 @@
 > 按优先级排列；每项完成后更新状态与证据（属性/日志/基准）。
 > 相关文档：[PERFORMANCE.md](PERFORMANCE.md)、[P7-SPEED-OPTIMIZATION.md](P7-SPEED-OPTIMIZATION.md)、[P6-ASSESSMENT.md](P6-ASSESSMENT.md)、[P9-COMPATIBILITY-PLAN.md](P9-COMPATIBILITY-PLAN.md)。
 
+## 0. P11：修复 MT7922 启动/冷启动重连时间偏长 [已完成 2026-12-27]
+
+- [x] 目标设置（2026-12-27）：修复 MT7922 启动重连时间偏长；ForbiddenItlwm + Intel AX210/MT7922 对照分析；USB EFI 重启测试；自动修复后停止自动化。计划见 [P11-STARTUP-RECONNECT.md](P11-STARTUP-RECONNECT.md)。
+- [x] ForbiddenItlwm 编译：`retropineaple/ForbiddenItlwm@3caa21b` + MacKernelSDK `3f75008`，`build-sequoia/ForbiddenItlwm.kext` 构建成功（`fd2c3e26…`）。
+- [x] USB EFI 部署脚本支持：`tools/deploy_usb.sh` `MTK_DEPLOY_FORBIDDEN=1`、`tools/oc_forbidden.py`（MinKernel 24.2.0/MaxKernel 24.99.99，冲突旧 AirportItlwm 自动禁用并备份）。
+- [x] 对照测试（USB EFI Debug + ForbiddenItlwm）：Intel 快速重启两次 3.15–3.16s 一次成功、0 deauth；MTK 冷启动 6–8 轮 reason15/2；`MtkEvtLog`/`DEARUN`/`MtkRxFilter` 定位：`wclSelectBetterBss` 误选 `.54` + RUN 早期 `DROP_OTHER_UC` 丢 EAPOL-1 + AP 快速重启 ~40s 冷却窗口。
+- [x] 修复 MT7922 启动重连并 USB EFI 多次验证（fix1→fix5/fix6→最终 Release `99174938`：2 轮 reason15、boot→PORT1 ~21s、boot→DHCP ~23.4s、`verify_variant_boot --variant release --curl` PASS、无 panic）；`dist/` 8 变体重打包；`touch .tmp/auto-loop/stop` 已停止自动化。
+- [x] P11b 补丁（2026-12-27）：修复重启后二次关联成功但 link-down 丢失（169.254/“无互联网”）；`handleWCLLink` 同步 net80211 `if_link_state`、`handleNewState(S_SCAN)` 置 `fLinkDownPending` 由 pollRx 补发 link-down、`abortWCLJoin` 仅中止在途 join；Debug `4F512261`/Release `93D82EF5` 真机 PASS（桌面后 ~3s 连上，Release boot→IP ~22.7s，ping/curl/awdl0/白名单属性 PASS），8 变体与 dist 刷新。
+
 ## 1. TX 3.4ms/PPDU 延迟与吞吐差距 [已解决（延迟根因）；吞吐受环境波动持续监控]
 
 > 正确解决方案权威说明见 [LATENCY-FIX.md](LATENCY-FIX.md)（根因：mt7916 偏移 + ODTR 0x001c003c + AGG PCR1 0x0100092b 重写/2s watchdog；验收：tx_delay 3–4、ping en3 2.6–2.9ms、fixes=0）。

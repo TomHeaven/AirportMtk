@@ -107,7 +107,7 @@ public:
                      uint32_t mgmtBefore, uint32_t failBefore,
                      uint32_t errBefore);
     void noteDeauthForFastScan(uint32_t reason) {
-        if (reason == 2) {
+        if (reason == 2 || reason == 15) {
             uint64_t now = mach_absolute_time();
             fLastDeauthTick = now;
             /* Each AP-initiated DEAUTH r=2 opens a fresh airportd re-join;
@@ -517,6 +517,7 @@ private:
     int mwxDataTest(struct ieee80211com *ic);
     int assocSetup(struct ieee80211com *ic);
     void scanStartAsync(struct ieee80211com *ic);
+    void processPendingLinkDown(void);
     void reportRxTxProps(void);
 #ifdef MTK_DIAG
     void reportRxTxPropsDiag(void);
@@ -710,6 +711,12 @@ private:
     uint32_t fLastStaState;
     uint32_t fRelWpaSig;   /* Release compact MtkWpa change detector */
     bool fScanPending;
+    /* Force an OS link-down notification from pollRx (outside the WCL
+     * command gate) when a SCAN transition leaves an active link without
+     * calling proto newstate.  Without this, a leave/abort within 10s of an
+     * AP deauth skips the link-down call and IO80211/airportd stay
+     * "associated" with no data path (169.254 link-local, no internet). */
+    bool fLinkDownPending;
     bool fInNewState;
     bool fPendingNsValid;
     int fPendingNs, fPendingNsArg;

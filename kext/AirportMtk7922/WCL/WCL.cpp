@@ -674,19 +674,27 @@ IOReturn AirportMtk7922SkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &j
             memcpy(join.bssid, pin, 6);
             gWclPinOverride++;
         } else if ((pin[0] | pin[1] | pin[2] | pin[3] | pin[4] | pin[5]) == 0) {
-            uint8_t sel[6];
-            char info[192] = {};
-            if (wclSelectBetterBss(ic, join, sel, info, sizeof(info),
-                                   &wclSelChan, &wclSelBand) &&
-                memcmp(sel, join.bssid, 6) != 0) {
-                memcpy(join.bssid, sel, 6);
-                wclReselected = true;
-                gWclJoinSelCount++;
-                if (instance != NULL) {
-                    OSString *str = OSString::withCString(info);
-                    if (str) {
-                        mtkDiagSetProp(instance, "MtkWclJoinSel", str);
-                        str->release();
+            if (!wclStartupJoinSettled || wclReselectDisabled) {
+                if (mx != NULL)
+                    mx->noteEvent("WCLresel skip=%s b=%02x%02x%02x%02x%02x%02x",
+                                  !wclStartupJoinSettled ? "first" : "fail",
+                                  join.bssid[0], join.bssid[1], join.bssid[2],
+                                  join.bssid[3], join.bssid[4], join.bssid[5]);
+            } else {
+                uint8_t sel[6];
+                char info[192] = {};
+                if (wclSelectBetterBss(ic, join, sel, info, sizeof(info),
+                                       &wclSelChan, &wclSelBand) &&
+                    memcmp(sel, join.bssid, 6) != 0) {
+                    memcpy(join.bssid, sel, 6);
+                    wclReselected = true;
+                    gWclJoinSelCount++;
+                    if (instance != NULL) {
+                        OSString *str = OSString::withCString(info);
+                        if (str) {
+                            mtkDiagSetProp(instance, "MtkWclJoinSel", str);
+                            str->release();
+                        }
                     }
                 }
             }
@@ -1038,7 +1046,21 @@ IOReturn AirportMtk7922SkywalkInterface::leaveWCLNetwork()
 
 IOReturn AirportMtk7922SkywalkInterface::abortWCLJoin()
 {
-    leaveWCLNetwork();
+    ieee80211com *ic = fHalService ? fHalService->get80211Controller() : NULL;
+    bool joining = joinPending || joinDeferred ||
+        (ic != NULL && (ic->ic_state == IEEE80211_S_AUTH ||
+                        ic->ic_state == IEEE80211_S_ASSOC));
+    if (joining) {
+        leaveWCLNetwork();
+        publishWCLDebug("abort-leave");
+    } else {
+        /* JOIN_ABORT cancels a pending join; if the join already completed
+         * (ConnectComplete sent, link RUN), leave the active network alone.
+         * A stale auto-join abort right after the second join succeeded used
+         * to call leaveWCLNetwork() and drop a live link to SCAN while
+         * IO80211 stayed UP -> 169.254 link-local, "no internet" (P11b). */
+        publishWCLDebug("abort-noop");
+    }
     instance->postMessage(this, AirportWCL::JoinAbortComplete, nullptr, 0, true);
     return kIOReturnSuccess;
 }
@@ -1049,6 +1071,8 @@ void AirportMtk7922SkywalkInterface::handleWCLLink(bool up)
         return;
     if (up) gWclLinkUpCalls++; else gWclLinkDownCalls++;
     portAuthorized = up;
+    if (up)
+        wclStartupJoinSettled = true;
     if (up)
         wclLastDeauthEvtTick = 0;
     publishWCLDebug(up ? "wcl-link-up" : "wcl-link-down");
@@ -1068,6 +1092,22 @@ void AirportMtk7922SkywalkInterface::handleWCLLink(bool up)
             mx->noteEvent("WCLlink up=%u jp=%u fb=%u",
                           up ? 1u : 0u, joinPending ? 1u : 0u,
                           firstBeaconNotified ? 1u : 0u);
+    }
+    /* Keep net80211's ifp link_state in sync with the WCL/IO80211 link
+     * state.  WCL can report link-up at first beacon before the 4-way
+     * handshake authorizes the port (ni_port_valid=0), so proto newstate's
+     * RUN condition does not set ifp->if_link_state UP.  Without this sync a
+     * later SCAN/leave sees ifp == DOWN, skips link-down notification and
+     * leaves IO80211/airportd "connected" while the driver scans (P11b:
+     * 169.254 link-local, no internet). */
+    {
+        ieee80211com *ic = fHalService ? fHalService->get80211Controller() : NULL;
+        if (ic != NULL) {
+            if (up && ic->ic_state == IEEE80211_S_RUN)
+                ieee80211_set_link_state(ic, LINK_STATE_UP);
+            else if (!up)
+                ieee80211_set_link_state(ic, LINK_STATE_DOWN);
+        }
     }
     updateWCLLinkQuality(true);
 }
@@ -1218,11 +1258,10 @@ void AirportMtk7922SkywalkInterface::handleWCLEvent(int code, void *data)
                 publishWCLDebug("first-beacon");
                 instance->postMessage(this, AirportWCL::LinkStatus, &link, sizeof(link), true);
                 instance->postMessage(this, AirportWCL::FirstBeacon, &event, sizeof(event), true);
-                /* Ref: Arxusion/AirportMtkWlan WCL.cpp: WCL's supplicant
-                 * (eapolclient) starts the EAP/4-way exchange only after the
-                 * framework observes link-up; waiting for portAuthorized
-                 * deadlocks the join (4-way never starts, join times out).
-                 * Complete the WCL join (ConnectComplete) right here. */
+                /* NOTE: our WCL join path needs this early link-up for the
+                 * framework/supplicant to proceed; deferring it until
+                 * portAuthorized deadlocks the 4-way handshake (P11 test
+                 * 2026-12-27: 11 joins, eapol_rx=0, airportd 10s timeout). */
                 finishWCLJoin(0, 0, kIOReturnSuccess);
             }
             break;
@@ -1259,7 +1298,8 @@ void AirportMtk7922SkywalkInterface::handleWCLEvent(int code, void *data)
              * discovering .54 on ch149). */
             MtkMwx *mxFast = OSDynamicCast(MtkMwx, fHalService);
             uint8_t fastCh = mxFast != NULL ? mxFast->joinFastScanChan() : 0;
-            if (!pinnedNow && joinPending && !assocNotified &&
+            if (!pinnedNow && wclStartupJoinSettled && !wclReselectDisabled &&
+                joinPending && !assocNotified &&
                 ic->ic_state == IEEE80211_S_SCAN &&
                 ic->ic_des_esslen > 0) {
                 AirportWCL::JoinRequest cur = {};
@@ -1345,12 +1385,19 @@ void AirportMtk7922SkywalkInterface::handleWCLEvent(int code, void *data)
                 MtkMwx *mx = OSDynamicCast(MtkMwx, fHalService);
                 if (mx != NULL)
                     mx->noteDeauthForFastScan(gMtkLastDeauthReason);
-                bool early = gMtkLastDeauthReason == 2 &&
+                bool early = (gMtkLastDeauthReason == 2 ||
+                              gMtkLastDeauthReason == 15) &&
                     wclLastAssocTick != 0 &&
                     mach_absolute_time() - wclLastAssocTick < 6000000000ULL;
+                if (early) {
+                    wclReselectDisabled = true;
+                }
                 if (early && ic->ic_bss != NULL) {
                     uint8_t fb[6];
                     memcpy(fb, ic->ic_bss->ni_bssid, 6);
+                    if (mx != NULL)
+                        mx->noteEvent("WCLresel off=fail b=%02x%02x%02x%02x%02x%02x",
+                                      fb[0], fb[1], fb[2], fb[3], fb[4], fb[5]);
                     if (memcmp(fb, wclFailBssid, 6) == 0) {
                         wclFailCount++;
                     } else {

@@ -42,9 +42,10 @@ KEXT="$PROJECT/kext/build/sonoma-$VARIANT_DIR/AirportMtk7922.kext"
 [ -d "$KEXT" ] || fail "kext not built: $KEXT"
 [ -x "$KEXT/Contents/MacOS/AirportMtk7922" ] || fail "kext executable missing (incomplete build): $KEXT/Contents/MacOS/AirportMtk7922"
 
-# 1) 定位 U 盘（含 TomU100 卷的物理盘）
-DEV="$(diskutil list 2>/dev/null | awk '/TomU100/ {print $NF; exit}')"
-[ -n "$DEV" ] || fail "volume TomU100 not found (USB not plugged?)"
+# 1) 定位 U 盘（含 TomU100 卷的物理盘；可用 MTK_DEPLOY_VOLUME 指定外置卷名）
+USB_VOL="${MTK_DEPLOY_VOLUME:-TomU100}"
+DEV="$(diskutil list 2>/dev/null | awk -v n="$USB_VOL" 'index($0, n) {print $NF; exit}')"
+[ -n "$DEV" ] || fail "volume $USB_VOL not found (USB not plugged?)"
 USB_DISK="$(dinfo "$DEV" ParentWholeDisk)"
 [ -n "$USB_DISK" ] || fail "cannot resolve parent disk of $DEV"
 if [ "$(dinfo "$USB_DISK" Internal)" != "false" ]; then
@@ -149,6 +150,21 @@ if [ -n "${MTK_AWDL_TESTPEER:-}" ]; then
         remove) python3 -I "$PROJECT/tools/oc_bootarg.py" "$MP/EFI/OC/config.plist" remove amtk_awdl_testpeer=1 >/dev/null || fail "oc_bootarg testpeer remove failed" ;;
         *) fail "invalid MTK_AWDL_TESTPEER=$MTK_AWDL_TESTPEER (use 1 or remove)" ;;
     esac
+fi
+# 4g) 可选：为 Intel AX210 对比测试安装 ForbiddenItlwm（MTK_DEPLOY_FORBIDDEN=1）
+if [ "${MTK_DEPLOY_FORBIDDEN:-0}" = "1" ]; then
+    FORBIDDEN_KEXT="${MTK_FORBIDDEN_KEXT:-$PROJECT/.tmp/ref/ForbiddenItlwm/build-sequoia/ForbiddenItlwm.kext}"
+    [ -d "$FORBIDDEN_KEXT" ] || fail "ForbiddenItlwm.kext not built: $FORBIDDEN_KEXT"
+    [ -x "$FORBIDDEN_KEXT/Contents/MacOS/ForbiddenItlwm" ] || fail "ForbiddenItlwm executable missing: $FORBIDDEN_KEXT"
+    COPYFILE_DISABLE=1 rm -rf "$MP/EFI/OC/Kexts/ForbiddenItlwm.kext" "$MP/EFI/OC/Kexts/._ForbiddenItlwm.kext"
+    COPYFILE_DISABLE=1 cp -RX "$FORBIDDEN_KEXT" "$MP/EFI/OC/Kexts/" || fail "copy ForbiddenItlwm failed"
+    rm -f "$MP/EFI/OC/Kexts/._ForbiddenItlwm.kext" 2>/dev/null || true
+    python3 -I "$PROJECT/tools/oc_forbidden.py" "$MP/EFI/OC/config.plist" add >/dev/null || fail "oc_forbidden add failed"
+    F1="$(shasum -a 256 "$FORBIDDEN_KEXT/Contents/MacOS/ForbiddenItlwm" 2>/dev/null | awk '{print $1}')"
+    F2="$(shasum -a 256 "$MP/EFI/OC/Kexts/ForbiddenItlwm.kext/Contents/MacOS/ForbiddenItlwm" 2>/dev/null | awk '{print $1}')"
+    [ -n "$F1" ] && [ "$F1" = "$F2" ] || fail "ForbiddenItlwm hash check failed ($F1 vs $F2)"
+elif [ "${MTK_DEPLOY_FORBIDDEN:-0}" = "remove" ]; then
+    python3 -I "$PROJECT/tools/oc_forbidden.py" "$MP/EFI/OC/config.plist" remove >/dev/null || fail "oc_forbidden remove failed"
 fi
 plutil -lint "$MP/EFI/OC/config.plist" >/dev/null || fail "config.plist lint failed"
 

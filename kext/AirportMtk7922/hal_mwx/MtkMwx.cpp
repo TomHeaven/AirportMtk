@@ -3061,6 +3061,7 @@ attach(IOPCIDevice *device)
     fScanStartTick = 0;
     fScanActive = false;
     fScanPending = false;
+    fLinkDownPending = false;
     memset(fLastRunBssid, 0, sizeof(fLastRunBssid));
     fLastRunChan = fLastRunBand = 0;
     fLastRunValid = false;
@@ -3540,6 +3541,7 @@ disable(IONetworkInterface *netif)
     fBgScanEndTick = 0;
     fScanActive = false;
     fScanPending = false;
+    fLinkDownPending = false;
     fScanStartTick = 0;
     fScanDoneCount = 0;
     fScanDoneEid = 0;
@@ -13105,6 +13107,16 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
                 !ic->ic_wcl_scan_requested) {
                 fScanPending = false;
                 fScanRestartReq = false;
+                /* P11b: this path bypasses proto newstate (no
+                 * ieee80211_set_link_state(DOWN) call).  If the link was
+                 * still UP (e.g. leave/abort right after the second join
+                 * succeeded within the 10s post-deauth window), notify
+                 * link-down from pollRx; otherwise IO80211/airportd stay
+                 * "connected" while the driver scans (no DHCP/internet). */
+                if (ic->ic_if.if_link_state == LINK_STATE_UP)
+                    fLinkDownPending = true;
+                noteEvent("SCAN skip post-deauth up=%u",
+                          ic->ic_if.if_link_state == LINK_STATE_UP ? 1u : 0u);
                 /* Complete the transition to SCAN locally (no hw scan yet;
                  * WCL's next scan/join request will start it).  Breaking
                  * without updating ic_state left it in S_AUTH, so
@@ -13112,7 +13124,6 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
                  * busy (scanErr) and auto-join stalled ~56s until a late
                  * WCLjoin. */
                 ic->ic_state = IEEE80211_S_SCAN;
-                noteEvent("SCAN skip post-deauth");
                 break;
             }
         }
@@ -13120,6 +13131,11 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
         /* Defer hw scan to pollRx (single-threaded owner of MCU/RX rings) */
         if (!fScanActive)
             fScanPending = true;
+        /* Belt-and-suspenders: any SCAN transition (including normal branch)
+         * that leaves ifp link_state UP without calling proto newstate must
+         * still deliver a link-down notification from pollRx. */
+        if (ic->ic_if.if_link_state == LINK_STATE_UP)
+            fLinkDownPending = true;
         break;
     case IEEE80211_S_AUTH:
         fNsAuth++;
@@ -13214,7 +13230,14 @@ handleNewState(struct ieee80211com *ic, int nstate_i, int arg)
          * unicast still passes while other clients' unicast is dropped by the
          * MAC instead of flooding the RX ring + host pre-filter. */
         if (fHwType != MWX_HW_MT7925) {
-            const uint32_t setBits = 0x00040000U;
+            /* P11: keep hardware DROP_OTHER_UC cleared until the 4-way
+             * handshake authorizes the port (ni_port_valid).  At RUN entry
+             * this is usually still false; enabling DROP_OTHER_UC before
+             * port authorization can drop the AP's EAPOL-1 (own unicast) and
+             * make the AP time out with IEEE reason 15 for many rounds.  The
+             * watchdog re-enables DROP_OTHER_UC once ni_port_valid becomes 1. */
+            const uint32_t setBits =
+                (ic->ic_bss != NULL && ic->ic_bss->ni_port_valid) ? 0x00040000U : 0U;
             const uint32_t mask = setBits | mtkRfcrRelaxMask();
             regRmw(MT_WF_RFCR(0), setBits, mask);
             regRmw(MT_WF_RFCR(1), setBits, mask);
@@ -14409,6 +14432,25 @@ pollIrqAck()
     }
 }
 
+/* Deliver a pending OS link-down notification from the poll thread.  SCAN
+ * transitions under WCL bypass proto ieee80211_newstate (which normally calls
+ * ieee80211_set_link_state(DOWN)); if a leave/abort drops an active link to
+ * SCAN in the 10s post-deauth fast path, notify IO80211/airportd here so they
+ * do not stay "associated" with no data path. */
+void MtkMwx::
+processPendingLinkDown(void)
+{
+    if (!fLinkDownPending)
+        return;
+    fLinkDownPending = false;
+    if (fIc == NULL)
+        return;
+    if (fIc->ic_if.if_link_state == LINK_STATE_UP) {
+        noteEvent("LINKDOWN pending st=%u", (unsigned)fIc->ic_state);
+        ieee80211_set_link_state(fIc, LINK_STATE_DOWN);
+    }
+}
+
 /*
  * P10-4c: MT7925 top-level RX/scan/join poll.  Drains the Connac3 MCU ring
  * (mcuPollRx) and RX data ring (mwx7925PollRxScan -> mwx7925HandleRxPacket),
@@ -14444,6 +14486,7 @@ pollRxMt7925()
         }
         return 0;
     }
+    processPendingLinkDown();
     work += mcuPollRx();
     work += mwx7925PollRxScan();
     pollIrqAck();
@@ -14879,7 +14922,8 @@ pollRx()
              * unicast), all relax drop bits cleared (incl. TIM/other-BSS/mcast/
              * bcast; + AWDL A2/A3/mcast-filtered when armed). During AUTH/ASSOC
              * keep DROP_OTHER_UC cleared so join responses always arrive. */
-            const bool running = (fIc->ic_state == IEEE80211_S_RUN);
+            const bool running = (fIc->ic_state == IEEE80211_S_RUN) &&
+                fIc->ic_bss != NULL && fIc->ic_bss->ni_port_valid;
             const uint32_t relax = mtkRfcrRelaxMask();
             const uint32_t wantSet = running ? 0x00040000U : 0U;
             const uint32_t clearBits = running ? (relax & ~0x00040000U) : (relax | 0x00040000U);
@@ -14946,6 +14990,7 @@ pollRx()
         }
         return 0;
     }
+    processPendingLinkDown();
     if (fCountryUpdated) {
         char cg[96];
         fCountryUpdated = 0;

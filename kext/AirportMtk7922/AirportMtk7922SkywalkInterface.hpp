@@ -479,6 +479,13 @@ private:
     uint64_t wclLastDeauthEvtTick = 0;
     uint8_t wclFailBssid[6] = {};
     uint32_t wclFailCount = 0;
+    /* P11 startup reconnect: honor airportd's requested BSS on the first
+     * join after boot (same behavior as Intel/ForbiddenItlwm and the .29
+     * fast-clean BSS), and fall back to it if a reselected BSS is rejected
+     * early with IEEE reason 2 (DEAUTH).  Allows the VHT160-class BSS
+     * optimization on later reconnects, not during cold-boot association. */
+    bool wclStartupJoinSettled = false;
+    bool wclReselectDisabled = false;
     uint8_t wclPermanentMAC[6] = {};
     bool wclStopping;
 #endif
